@@ -1854,16 +1854,141 @@ def _wc_state_from_plane(hyp, n):
     return hyp.rp * p_hat, hyp.vp * q_hat
 
 
+def _wc_rot_gmst(t):
+    g = math.radians(_wc_gmst_deg(t))
+    c, s_ = math.cos(g), math.sin(g)
+    return np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _wc_site_unit(lat_deg, lon_deg):
+    ph, l = math.radians(lat_deg), math.radians(lon_deg)
+    return np.array([math.cos(ph) * math.cos(l),
+                     math.cos(ph) * math.sin(l), math.sin(ph)])
+
+
+def _wc_bigcircle_dest(lat0, lon0, A0, D, r_orb):
+    d = D / r_orb
+    A, ph0, l0 = math.radians(A0), math.radians(lat0), math.radians(lon0)
+    ph2 = math.asin(math.sin(ph0) * math.cos(d)
+                    + math.cos(ph0) * math.sin(d) * math.cos(A))
+    l2 = l0 + math.atan2(math.sin(A) * math.sin(d) * math.cos(ph0),
+                         math.cos(d) - math.sin(ph0) * math.sin(ph2))
+    return ph2, l2
+
+
+def _wc_ascent_chain(hyp, t_anchor, t_a, D, lat0, lon0):
+    """A1c 上升段闭合链（内联自文昌几何，无外部文件依赖）。
+    固定上升时长 t_a(min)、航程 D(km)，解 (dsec, A0) 使
+      res1 = dot(cross(r_site(t_lift), s), r_ins) = 0   共面 → 射向 A0
+      res2 = t_ins + coast − t_anchor = 0               计时 → 离台偏移 dsec
+    t_anchor 为近地点/TMI burn 历元（由出发历元锁定）。
+    返回 dict(t_lift, t_ins, A0, lat_ins, lon_ins, n, i_deg, du, coast, res1, res2,
+              r_ins, closed) 或 None。
+    """
+    s = hyp.s
+    T = hyp.period_min
+    nu = math.radians(hyp.nu_inf_deg)
+    r_orb = hyp.rp
+
+    def chain(dsec, A0):
+        t_lift = t_anchor - _b_dt.timedelta(minutes=t_a) + _b_dt.timedelta(seconds=dsec)
+        t_ins = t_lift + _b_dt.timedelta(minutes=t_a)
+        r_s_in = _WC_R_EARTH * (_wc_rot_gmst(t_lift) @ _wc_site_unit(lat0, lon0))
+        ph2, l2 = _wc_bigcircle_dest(lat0, lon0, A0, D, r_orb)
+        r_ins = _wc_rot_gmst(t_ins) @ (r_orb * _wc_site_unit(math.degrees(ph2),
+                                                             math.degrees(l2)))
+        cx = np.cross(r_s_in, s)
+        if float(np.linalg.norm(cx)) < 1e-9:
+            return None
+        det = float(np.dot(cx, r_ins))
+        n = cx / np.linalg.norm(cx)
+        if n[2] < 0:
+            n = -n
+        p_hat = _wc_unit(math.cos(nu) * s - math.sin(nu) * np.cross(n, s))
+        q_hat = np.cross(n, p_hat)
+        ph_ins = math.atan2(float(r_ins @ q_hat), float(r_ins @ p_hat))
+        du = (-math.degrees(ph_ins)) % 360.0
+        coast = du / 360.0 * T
+        res2 = (t_ins + _b_dt.timedelta(minutes=coast) - t_anchor).total_seconds() / 60.0
+        return dict(t_lift=t_lift, t_ins=t_ins, A0=A0,
+                    lat_ins=math.degrees(ph2),
+                    lon_ins=((math.degrees(l2) + 180) % 360) - 180,
+                    n=n, i_deg=math.degrees(math.acos(n[2])),
+                    r_ins=r_ins, du=du, coast=coast, res1=det, res2=res2)
+
+    def inner(dsec):
+        prev, br = None, None
+        for A0 in range(60, 172, 4):
+            c = chain(dsec, float(A0))
+            if c is None:
+                prev = None
+                continue
+            if prev is not None and prev[1] * c["res1"] <= 0:
+                br = (prev[0], float(A0))
+                break
+            prev = (float(A0), c["res1"])
+        if br is None:
+            return None
+        lo, hi = br
+        flo = chain(dsec, lo)["res1"]
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            c = chain(dsec, mid)
+            if c is None:
+                break
+            fm = c["res1"]
+            if flo * fm <= 0:
+                hi = mid
+            else:
+                lo, flo = mid, fm
+        return chain(dsec, 0.5 * (lo + hi))
+
+    prev, br, best = None, None, None
+    for dsec in range(-int(T * 60) - 60, 1, 90):
+        c = inner(float(dsec))
+        if c is None:
+            prev = None
+            continue
+        if best is None or abs(c["res2"]) < abs(best["res2"]):
+            best = c
+        if prev is not None and prev[1] * c["res2"] <= 0:
+            br = (prev[0], float(dsec))
+            break
+        prev = (float(dsec), c["res2"])
+    if br is None:
+        return dict(best, closed=False) if best else None
+    lo, hi = br
+    c_lo = inner(lo)
+    if c_lo is None:
+        return dict(best, closed=False) if best else None
+    flo = c_lo["res2"]
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        cm = inner(mid)
+        if cm is None:
+            lo = mid
+            continue
+        if flo * cm["res2"] <= 0:
+            hi = mid
+        else:
+            lo, flo = mid, cm["res2"]
+    c = inner(0.5 * (lo + hi))
+    return dict(c, closed=True) if c else dict(best, closed=False)
+
+
 # ---------------------------------------------------------------------------
 # 最终输入 CSV（发射段 + 日心段逐事件状态向量）—— 内置于 --bridge
 #   格式与《最终输入表.md》第3节一致；发射段前置，日心段接 --bridge 产物。
 #   发射段的 LEO/TMI 状态由文昌几何用本解 V∞ 算出。
 #   缺 wenchang 字段时返回 None。
 # ---------------------------------------------------------------------------
-def export_final_input_csv(nodes, bridge_data, out_path, rp=6578.137):
+def export_final_input_csv(nodes, bridge_data, out_path, rp=6578.137,
+                           ascent_min=13.0, downrange_km=1600.0):
     """bridge_data = (cols, rows) —— 由 export_bridge_csv(return_rows=True) 内存给出；
     日心段关键列（B 平面目标/Δv/燃烧语义/残差）一并并入，
-    使本表自包含、可直接喂 GMAT，无需再查桥接表。"""
+    使本表自包含、可直接喂 GMAT，无需再查桥接表。
+    文昌段用 A1c（真实 downrange 上升段闭合）口径：
+    以 TMI burn 历元为锚，反解离台/关机点时刻与地面射向。"""
     _meta = nodes.get("meta") or {}
     wc = _meta.get("wenchang")
     if not wc:
@@ -1875,20 +2000,35 @@ def export_final_input_csv(nodes, bridge_data, out_path, rp=6578.137):
     dec = math.radians(float(wc["dec_deg"]))
     vinf_eq = vinf * np.array([math.cos(dec) * math.cos(ra),
                                math.cos(dec) * math.sin(ra), math.sin(dec)])
-    t_liftoff = _b_dt.datetime.strptime(wc["liftoff_utc"], "%Y-%m-%d %H:%M:%S")
-    t_inject = _b_dt.datetime.strptime(wc["t_launch_utc"], "%Y-%m-%d %H:%M:%S")
     t_soi = _b_dt.datetime.strptime(wc["soi_exit_utc"], "%Y-%m-%d %H:%M:%S")
     lat, lon = _WC_WENCHANG
     hyp = _wc_build_hyperbola(vinf_eq, rp)
-    g = _wc_prograde_at(hyp, t_inject, lat, lon)
-    r_s, north, east = _wc_site_state(t_inject, lat, lon)
-    n = np.cross(r_s, hyp.s)
-    n = n / np.linalg.norm(n)
-    if n[2] < 0:
-        n = -n
-    r_p, v_p = _wc_state_from_plane(hyp, n)
-    coast_min = g.coast_min
-    t_burn = t_inject + _b_dt.timedelta(minutes=coast_min)
+
+    # A1c 锚点 = TMI burn（近地点）历元：优先取 step8 写入的 burn_epoch_utc，
+    # 否则用 step8 的 t_launch_utc(=A1 测站过顶时刻)+其 coast 反推出 burn 历元。
+    # 该历元由 V∞+departure 锁定，两种来源逐位一致。
+    if wc.get("burn_epoch_utc"):
+        t_burn = _b_dt.datetime.strptime(wc["burn_epoch_utc"], "%Y-%m-%d %H:%M:%S.%f")
+    elif wc.get("burn_epoch_utc_s"):
+        t_burn = _b_dt.datetime.strptime(wc["burn_epoch_utc_s"], "%Y-%m-%d %H:%M:%S")
+    else:
+        t_inject = _b_dt.datetime.strptime(wc["t_launch_utc"], "%Y-%m-%d %H:%M:%S")
+        g_a1 = _wc_prograde_at(hyp, t_inject, lat, lon)
+        t_burn = t_inject + _b_dt.timedelta(minutes=g_a1.coast_min)
+
+    asc = _wc_ascent_chain(hyp, t_burn, ascent_min, downrange_km, lat, lon)
+    if asc is None:
+        raise ValueError("A1c 上升段闭合失败（downrange=%.1f km）" % downrange_km)
+    t_liftoff = asc["t_lift"]
+    t_burnout = asc["t_ins"]          # 上升段关机/入轨点（downrange 1600 km 处）
+    coast_min = asc["coast"]
+    az_a0 = asc["A0"]
+    inc_deg = asc["i_deg"]
+    lat_ins, lon_ins = asc["lat_ins"], asc["lon_ins"]
+    r_p, v_p = _wc_state_from_plane(hyp, asc["n"])
+    # burnout 惯性位置（real up-range 入轨点），及其停泊圆轨道速度（n×r 方向）
+    r_burnout = asc["r_ins"]
+    v_burnout = math.sqrt(_WC_MU_EARTH / rp) * _wc_unit(np.cross(asc["n"], r_burnout))
 
     def _mjd_utc(dt):
         return (dt - _b_dt.datetime(1858, 11, 17)).total_seconds() / 86400.0
@@ -1922,9 +2062,10 @@ def export_final_input_csv(nodes, bridge_data, out_path, rp=6578.137):
         r += [str(ex.get(k, "")) for k in head[11:]]
         rows.append(r)
 
-    # 发射段 4 行（无 GMAT 打靶/燃烧信息，对应列留空）
+    # 发射段 4 行（A1c 真实上升段；无 GMAT 打靶/燃烧信息，对应列留空）
     _add("liftoff", "Wenchang", t_liftoff, "Ground(19.6145N,110.9518E)")
-    _add("injection_site_overhead", "Earth", t_inject, "EarthICRF")
+    _add("injection_burnout", "Earth", t_burnout, "EarthICRF",
+         xyz=r_burnout, vxyz=v_burnout)
     _add("leo_tmi_burn", "Earth", t_burn, "EarthICRF", xyz=r_p, vxyz=v_p)
     _add("soi_exit", "Earth", t_soi, "EarthICRF")
 
@@ -1944,7 +2085,11 @@ def export_final_input_csv(nodes, bridge_data, out_path, rp=6578.137):
         "# eveej2029 最终输入 CSV —— step6 --bridge 一步生成，自包含（无需 60 列桥接表）",
         "# 发射段: 地心 EarthICRF (J2000), rp=%.3f km, V∞=%.6f km/s RA=%.4f DEC=%.4f" %
         (rp, vinf, float(wc["ra_deg"]), float(wc["dec_deg"])),
-        "# LEO/TMI 点火为点火后状态, GMAT 勿再叠加脉冲; 入轨点过顶->点火滑行 %.4f min" % coast_min,
+        "# 上升段 A1c(真实 downrange 闭合): 离台->关机 %.1f min, 航程 %.0f km, "
+        "地面射向 A0=%.4f°, 倾角 %.4f°, 关机点 %.2fN %.2fE" %
+        (ascent_min, downrange_km, az_a0, inc_deg, lat_ins, lon_ins),
+        "# injection_burnout=上升段关机入轨点(200km圆轨道速度), 关机->TMI点火滑行 %.4f min; "
+        "leo_tmi_burn 为点火后状态, GMAT 勿再叠加脉冲" % coast_min,
         "# 日心段: SunMJ2000Eq (Origin=Sun, Axes=MJ2000Eq);",
         "#   burn_semantics=post_burn 的行状态已含 Δv, 勿再叠加; pre_burn 的行在 burn_epoch 施加 dv 三分量;",
         "#   BT_target_body_km/BR_target_body_km = GMAT BdotT/BdotR 在 <Body>MJ2000Eq 的打靶目标;",
@@ -1987,6 +2132,10 @@ def main(argv=None) -> int:
                          "默认 final_input.csv，传 'none' 关闭")
     ap.add_argument("--rp", type=float, default=6578.137,
                     help="LEO 停泊轨道半径 km（默认 6578.137 = 200 km 高度）")
+    ap.add_argument("--ascent", type=float, default=13.0,
+                    help="上升段时长 min（默认 13，A1c 离台到关机）")
+    ap.add_argument("--downrange", type=float, default=1600.0,
+                    help="上升段航程 km（默认 1600，A1c 关机点相对文昌站的大圆航程）")
     ap.add_argument("--legacy-csv", action="store_true",
                     help="用 legacy 混合坐标系导出（仅对拍；不建议直接给 GMAT）")
     ap.add_argument("--plot", action="store_true", help="出图3.34~3.37")
@@ -2046,7 +2195,8 @@ def main(argv=None) -> int:
     if a.final_csv is None or a.final_csv.lower() != "none":
         final_path = a.final_csv or _b_os.path.join(_b_os.getcwd(), "final_input.csv")
         try:
-            export_final_input_csv(nodes, bridge_data, final_path, a.rp)
+            export_final_input_csv(nodes, bridge_data, final_path, a.rp,
+                                   a.ascent, a.downrange)
         except Exception as ex:
             print("最终输入 CSV 跳过（nodes 无文昌段）：%s" % ex)
     return 0
