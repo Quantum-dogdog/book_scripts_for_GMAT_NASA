@@ -276,6 +276,7 @@ UTC_MODJULIAN_OFFSET = GMAT_UTC_MODJULIAN_BASE - STD_MJD_BASE   # = 29999.5
 INC_WENCHANG = 19.6145                # 文昌纬度 (deg)
 T_LEO_MIN = 88.3                      # 200 km 圆轨道周期 (min)
 ASCENT_MIN = 13.0                     # 上升段时间 (min)，长五二级一次关机 T+13min（step11 口径）
+DOWNRANGE_KM = 1600.0                 # A1c 上升段航程 (km)，关机点相对文昌站的大圆航程
 
 DAY = 86400.0
 MU_SUN = _mu_sun()                 # m^3/s^2
@@ -1045,21 +1046,22 @@ class PureMGA:
             _add_utcmodjulian(_fb)
         for _ds in nodes["dsms"]:
             _add_utcmodjulian(_ds)
-        # step11 文昌上升段时序对齐：step8 的 t_launch_utc 是入轨点（测站过顶）
-        # 时刻，TMI 点火 = t_launch_utc + coast；step11 定义
-        # 起飞 liftoff = 点火 − coast − 上升段(13 min) = 入轨时刻 − 13 min。
-        # 补 ascent_min / liftoff_utc / burn_utc 字段，不改原求解与结论。
+        # A1c 文昌上升段时序：launch_closure 已写入 liftoff_utc / burnout_utc /
+        # burn_epoch_utc / az_a0_deg 等字段（真实 downrange 闭合解）。这里仅对
+        # 未做 chain-close（无 A1c 字段）的旧结果补一套测站头顶默认值，保持兼容。
         _wc = nodes["meta"].get("wenchang")
-        if isinstance(_wc, dict) and _wc.get("ok"):
+        if isinstance(_wc, dict) and _wc.get("ok") and not _wc.get("burn_epoch_utc"):
             from datetime import datetime as _dt, timedelta as _td
             _burn = _wc.get("t_launch_utc")       # step8 口径：入轨(测站过顶)时刻
             try:
                 _burn_dt = _dt.strptime(_burn, "%Y-%m-%d %H:%M:%S")
                 _wc["ascent_min"] = float(ASCENT_MIN)
-                _wc["burn_utc"] = _burn                    # 入轨→滑行→TMI 点火的钟锚
+                _wc["downrange_km"] = float(DOWNRANGE_KM)
+                _wc["burn_utc"] = _burn
+                _wc["burn_epoch_utc"] = (_burn_dt + _td(minutes=float(_wc.get("coast_min", 0.0)))
+                                         ).strftime("%Y-%m-%d %H:%M:%S.%f")
                 _wc["liftoff_utc"] = (_burn_dt - _td(minutes=ASCENT_MIN)).strftime("%Y-%m-%d %H:%M:%S")
-                _wc["timing_convention"] = ("step11: liftoff = burn - coast - ascent(%.1f min); "
-                                            "t_launch_utc is the injection-site overhead epoch") % ASCENT_MIN
+                _wc["timing_convention"] = "A1c: liftoff -> burnout(ascent) -> coast -> TMI burn; downrange=%.0f km" % DOWNRANGE_KM
             except (TypeError, ValueError):
                 pass
         nodes["meta"]["coordinate_system"] = "J2000/ICRF equatorial inertial (km, km/s)"
@@ -1495,6 +1497,128 @@ def _wc_state_from_plane(hyp, n):
     return hyp.rp * p_hat, hyp.vp * q_hat
 
 
+def _wc_rot_gmst(t):
+    g = math.radians(_wc_gmst_deg(t))
+    c, s_ = math.cos(g), math.sin(g)
+    return np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _wc_site_unit(lat_deg, lon_deg):
+    ph, l = math.radians(lat_deg), math.radians(lon_deg)
+    return np.array([math.cos(ph) * math.cos(l),
+                     math.cos(ph) * math.sin(l), math.sin(ph)])
+
+
+def _wc_bigcircle_dest(lat0, lon0, A0, D, r_orb):
+    d = D / r_orb
+    A, ph0, l0 = math.radians(A0), math.radians(lat0), math.radians(lon0)
+    ph2 = math.asin(math.sin(ph0) * math.cos(d)
+                    + math.cos(ph0) * math.sin(d) * math.cos(A))
+    l2 = l0 + math.atan2(math.sin(A) * math.sin(d) * math.cos(ph0),
+                         math.cos(d) - math.sin(ph0) * math.sin(ph2))
+    return ph2, l2
+
+
+def _wc_ascent_chain(hyp, t_anchor, t_a, D, lat0, lon0):
+    """A1c 上升段闭合链（内联文昌几何，无外部文件依赖）。
+    固定上升时长 t_a(min)、航程 D(km)，解 (dsec, A0) 使
+      res1 = dot(cross(r_site(t_lift), s), r_ins) = 0   共面 → 射向 A0
+      res2 = t_ins + coast − t_anchor = 0               计时 → 离台偏移 dsec
+    t_anchor 为近地点/TMI burn 历元（由出发历元锁定）。
+    返回 dict(t_lift, t_ins, A0, lat_ins, lon_ins, n, i_deg, du, coast,
+              res1, res2, r_ins, closed) 或 None。
+    """
+    s = hyp.s
+    T = hyp.period_min
+    nu = math.radians(hyp.nu_inf_deg)
+    r_orb = hyp.rp
+
+    def chain(dsec, A0):
+        t_lift = t_anchor - timedelta(minutes=t_a) + timedelta(seconds=dsec)
+        t_ins = t_lift + timedelta(minutes=t_a)
+        r_s_in = _WC_R_EARTH * (_wc_rot_gmst(t_lift) @ _wc_site_unit(lat0, lon0))
+        ph2, l2 = _wc_bigcircle_dest(lat0, lon0, A0, D, r_orb)
+        r_ins = _wc_rot_gmst(t_ins) @ (r_orb * _wc_site_unit(math.degrees(ph2),
+                                                             math.degrees(l2)))
+        cx = np.cross(r_s_in, s)
+        if float(np.linalg.norm(cx)) < 1e-9:
+            return None
+        det = float(np.dot(cx, r_ins))
+        n = cx / np.linalg.norm(cx)
+        if n[2] < 0:
+            n = -n
+        p_hat = _wc_unit(math.cos(nu) * s - math.sin(nu) * np.cross(n, s))
+        q_hat = np.cross(n, p_hat)
+        ph_ins = math.atan2(float(r_ins @ q_hat), float(r_ins @ p_hat))
+        du = (-math.degrees(ph_ins)) % 360.0
+        coast = du / 360.0 * T
+        res2 = (t_ins + timedelta(minutes=coast) - t_anchor).total_seconds() / 60.0
+        return dict(t_lift=t_lift, t_ins=t_ins, A0=A0,
+                    lat_ins=math.degrees(ph2),
+                    lon_ins=((math.degrees(l2) + 180) % 360) - 180,
+                    n=n, i_deg=math.degrees(math.acos(n[2])),
+                    r_ins=r_ins, du=du, coast=coast, res1=det, res2=res2)
+
+    def inner(dsec):
+        prev, br = None, None
+        for A0 in range(60, 172, 4):
+            c = chain(dsec, float(A0))
+            if c is None:
+                prev = None
+                continue
+            if prev is not None and prev[1] * c["res1"] <= 0:
+                br = (prev[0], float(A0))
+                break
+            prev = (float(A0), c["res1"])
+        if br is None:
+            return None
+        lo, hi = br
+        flo = chain(dsec, lo)["res1"]
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            c = chain(dsec, mid)
+            if c is None:
+                break
+            fm = c["res1"]
+            if flo * fm <= 0:
+                hi = mid
+            else:
+                lo, flo = mid, fm
+        return chain(dsec, 0.5 * (lo + hi))
+
+    prev, br, best = None, None, None
+    for dsec in range(-int(T * 60) - 60, 1, 90):
+        c = inner(float(dsec))
+        if c is None:
+            prev = None
+            continue
+        if best is None or abs(c["res2"]) < abs(best["res2"]):
+            best = c
+        if prev is not None and prev[1] * c["res2"] <= 0:
+            br = (prev[0], float(dsec))
+            break
+        prev = (float(dsec), c["res2"])
+    if br is None:
+        return dict(best, closed=False) if best else None
+    lo, hi = br
+    c_lo = inner(lo)
+    if c_lo is None:
+        return dict(best, closed=False) if best else None
+    flo = c_lo["res2"]
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        cm = inner(mid)
+        if cm is None:
+            lo = mid
+            continue
+        if flo * cm["res2"] <= 0:
+            hi = mid
+        else:
+            lo, flo = mid, cm["res2"]
+    c = inner(0.5 * (lo + hi))
+    return dict(c, closed=True) if c else dict(best, closed=False)
+
+
 def load_step1():
     """返回文昌几何模块（SimpleNamespace）。
 
@@ -1512,7 +1636,11 @@ def load_step1():
         prograde_at=_wc_prograde_at,
         site_state=_wc_site_state,
         geometry_at=_wc_geometry_at,
-        state_from_plane=_wc_state_from_plane)
+        state_from_plane=_wc_state_from_plane,
+        ascent_chain=_wc_ascent_chain,
+        rot_gmst=_wc_rot_gmst,
+        site_unit=_wc_site_unit,
+        bigcircle_dest=_wc_bigcircle_dest)
     _WC_GEO_CACHE.append(mod)
     return mod
 
@@ -1674,22 +1802,57 @@ def launch_closure(res, prob: PureMGA, coast_max=30.0, back_days=3.0,
                     chain_ok=False, launchable=False)
         return base
     gap = best["residual_min"]
+
+    # ---- A1c：以 TMI burn（近地点）历元为锚，解真实 downrange 上升段闭合 ----
+    # burn 锚点与 step6 逐位一致：t_launch(A1 测站过顶) + A1 coast(rp=6578.137)。
+    # 该历元由 V∞+departure 锁定，换上升段方案不动它；日心段完全不受影响。
+    a1c = {}
+    try:
+        hyp_a1c = s1.build_hyperbola(vinf_eq, 6578.137)
+        t_launch = datetime.strptime(best["t_launch_utc"], "%Y-%m-%d %H:%M:%S")
+        g_a1c = s1.prograde_at(hyp_a1c, t_launch, s1.WENCHANG[0], s1.WENCHANG[1])
+        t_burn = t_launch + timedelta(minutes=g_a1c.coast_min)
+        asc = s1.ascent_chain(hyp_a1c, t_burn, ASCENT_MIN, DOWNRANGE_KM,
+                              s1.WENCHANG[0], s1.WENCHANG[1])
+        if asc:
+            a1c = dict(
+                liftoff_utc=asc["t_lift"].strftime("%Y-%m-%d %H:%M:%S"),
+                burnout_utc=asc["t_ins"].strftime("%Y-%m-%d %H:%M:%S"),
+                burn_epoch_utc=t_burn.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                az_a0_deg=float(asc["A0"]),
+                inc_a1c_deg=float(asc["i_deg"]),
+                coast_a1c_min=float(asc["coast"]),
+                downrange_km=float(DOWNRANGE_KM),
+                ascent_min=float(ASCENT_MIN),
+                lat_ins_deg=float(asc["lat_ins"]),
+                lon_ins_deg=float(asc["lon_ins"]),
+                a1c_closed=bool(asc.get("closed")),
+                a1c_res1=float(asc["res1"]), a1c_res2=float(asc["res2"]))
+    except Exception:
+        a1c = {}
+
+    # 判据字段改用 A1c 的射向/滑行/倾角（失败时退回 A1 值）
+    az_use = a1c.get("az_a0_deg", best["az_deg"])
+    coast_use = a1c.get("coast_a1c_min", best["coast_min"])
+    inc_use = a1c.get("inc_a1c_deg", best["inc_deg"])
+    in_corr = bool(az_lo <= az_use <= az_hi)
     base.update(
-        t_launch_utc=best["t_launch_utc"], inc_deg=best["inc_deg"],
-        az_deg=best["az_deg"], coast_min=best["coast_min"],
-        coast_ok=bool(best["coast_min"] <= coast_max),
-        in_corridor=bool(best["in_corridor"]),
+        t_launch_utc=best["t_launch_utc"], inc_deg=inc_use,
+        az_deg=az_use, coast_min=coast_use,
+        coast_ok=bool(coast_use <= coast_max),
+        in_corridor=in_corr,
         soi_exit_utc=best["soi_exit_utc"],
         soi_gap_min=float(gap),
         closure_residual_min=float(gap),
         chain_ok=bool(abs(gap) <= 1.0),
-        launchable=bool(best["coast_min"] <= coast_max and best["in_corridor"]),
+        launchable=bool(coast_use <= coast_max and in_corr),
         dt_to_dep_min=float((datetime.strptime(best["t_launch_utc"], "%Y-%m-%d %H:%M:%S")
                              - t_dep).total_seconds() / 60.0),
         i_min_deg=float(min(q["inc_deg"] for q in roots)),
         az_at_imin_deg=float(min(roots, key=lambda q: q["inc_deg"])["az_deg"]),
         coast_min_min=float(min(q["coast_min"] for q in roots)),
         n_windows_coast_ok=len(short))
+    base.update(a1c)
     return base
 
 
