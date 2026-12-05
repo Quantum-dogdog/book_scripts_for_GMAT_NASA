@@ -7,8 +7,9 @@
 链路：猪排图 v_SOI → 逃逸双曲线(e, θ1, ν∞, 停泊周期) → SOI→近地点计时
       → 当日窗口（顺行 + 射向走廊）→ 定时闭合解 → 上升段闭合链
       （联立「共面」与「计时」两个条件解射向 A0 与离台时刻）→ GMAT 状态。
-四套钟：A1 最优发射（理想入轨点）、A1c 全链闭合、A2 网格钟、B1 定时闭合。
-A1/A1c 出 SOI 偏离 departure 属正常（发射钟），A2/B1 严格准点（网格钟）。
+默认发射方案为 A1c：固定 downrange 航程的真实上升段全链闭合（离台→关机→近地点）。
+A2 网格钟、B1 定时闭合作为对接日心段的参考解保留。
+A1c 出 SOI 偏离 departure 属正常（发射钟），A2/B1 严格准点（网格钟）。
 
 用法：
   python step1_发射窗口与上升段闭合.py 2020-07-25 2021-02-11
@@ -725,19 +726,15 @@ def compute(departure: datetime, alt: float = 200.0,
     dl_tmi = ((wrap360(gmst_deg(t_tmi) + lon) - hyp.ra_deg + 180) % 360) - 180
 
     # ---- GMAT 初始状态 ----
+    # 默认方案为 A1c（真实 downrange 上升段闭合），测站头顶的理想化方案不再输出。
     gmat_states = []   # (label, t_launch, epoch, geom, rv, vv)
     asc = None
     if wins:
         w = wins[0]
         gA, rvA, vvA = tmi_state(hyp, w.t_opt, lat, lon)
         t_ign = w.t_opt + timedelta(minutes=w.coast_opt)
-        gmat_states.append((
-            "方案A1：★最优发射·严格弹道点火（发射 %s UTC + 滑行 %.2f min，"
-            "i=%.4f°；理想化：入轨点=测站头顶）"
-            % (fmt(w.t_opt), w.coast_opt, w.i_opt),
-            w.t_opt, t_ign, gA, rvA, vvA))
 
-        # ★ 上升段闭合链（锚定同一近地点历元 t_ign）
+        # ★ 默认：上升段闭合链（A1c，锚定同一近地点历元 t_ign）
         if ascent > 0:
             try:
                 asc = ascent_chain(hyp, t_ign, ascent, downrange, lat, lon)
@@ -753,13 +750,14 @@ def compute(departure: datetime, alt: float = 200.0,
                 if asc.get("closed"):
                     rvC, vvC = state_from_plane(hyp, asc["n"])
                     gmat_states.append((
-                        "方案A1c：★全链闭合·上升段平面（北京离台 %s + 上升 "
-                        "%.0f min + 滑行 %.2f min → 同一历元）"
-                        % (fmt_bj(asc["t_lift"]), asc["t_a"], asc["coast"]),
+                        "方案A1c：★默认·全链闭合上升段（北京离台 %s + 上升 "
+                        "%.0f min + 航程 %.0f km + 滑行 %.2f min → 同一历元）"
+                        % (fmt_bj(asc["t_lift"]), asc["t_a"], downrange,
+                           asc["coast"]),
                         asc["t_lift"], t_ign, None, rvC, vvC))
 
         gmat_states.append((
-            "方案A2：A1同一状态·网格钟历元（出SOI=departure，对接日心段用）",
+            "方案A2：测站头顶几何·网格钟历元（出SOI=departure，对接日心段参考）",
             w.t_opt, t_tmi, gA, rvA, vvA))
     for k, gh in enumerate(hits):
         _, rvB, vvB = tmi_state(hyp, gh.t_launch, lat, lon)
@@ -883,7 +881,7 @@ def report(r) -> str:
                         (t_soi - r["departure"]).total_seconds() / 86400.0))
         L.append("  注：状态为 TMI 点火后，GMAT 里不要再叠加脉冲；")
         L.append("      近地点 200 km 但能量为正，需关闭大气阻力。")
-        L.append("      A1/A1c 是发射钟，A2/B1 是网格钟；step2 的 --dep")
+        L.append("      A1c 是发射钟，A2/B1 是网格钟；step2 的 --dep")
         L.append("      建议填本报告给出的实际出 SOI 时刻。")
     L.append("=" * 70)
     return "\n".join(L)
