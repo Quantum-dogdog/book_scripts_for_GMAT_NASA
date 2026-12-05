@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 step8_纯MGA借力优化.py
 =====================
@@ -25,7 +23,7 @@ k 是**整数基因**（kmax>0 的段由 GA 自己选 k=0..kmax），直飞与 1
 在同一次搜索里一起竞争，不用声明；行星那边走了 j 圈是**输出量**，不是约束——
 只要到的时候行星在那儿，j 是多少都成立。于是同一个序列能同时搜 EEJ、EVVEJ……
 
-分两条路径算，原因是几何而不是实现口味（step9 的 A 段、C 段给了实测）：
+分两条路径算，原因是几何而不是实现口味：
 
 * **普通腿**（不同天体，或同体但 i=0 的出发段）→ 两点 Lambert。
 * **同体返回腿**（i>0 且 kmax>0）→ 转移角≈0° 时两点 Lambert 退化（Skipping_stone
@@ -59,7 +57,7 @@ python3 step8_纯MGA借力优化.py --case eveej2029 --rp-min earth=6678,venus=6
         --pop 60 --gen 120 --seed 5 --dsm-max 200 --wenchang \
         --out tw4_nodes_run.json --csv tw4_run.csv
 
-# 3) 逐位复放一条已经算过的染色体（不跑 SADE，回归对拍用）；强制圈数用 --kmax/--revs
+# 3) 逐位复放一条已算过的染色体（不跑 SADE）；强制圈数用 --kmax/--revs
 python3 step8_纯MGA借力优化.py --case eveej --x-seed data/eveej_puremga_1989_nodes.json \
         --replay --out replay_nodes.json
 python3 step8_纯MGA借力优化.py --case eveej --kmax 0,0,3,2 --revs 0,0,0,0
@@ -77,7 +75,7 @@ python3 step8_纯MGA借力优化.py --case eveej --scan \
 ------------
 * 岛之间互相独立，默认一岛一进程（Python 适应度回调受 GIL 限制，线程并行无效）。
   `--islands auto` = min(CPU 核数, 8)；`--serial` 退回单进程。同一 seed 下并行与
-  串行逐位一致，可以放心拿来对拍。
+  与并行结果逐位一致。
 * 冠军只代表 GA 选了哪一支（直飞 / 1:1 / 2:1…），不代表另一支没被搜过。
   所以每次跑完会打一张"分支族谱"：把各岛末种群按圈数 k 归族，每族取 J 最小的一条
   再精算。谐振族要是从表上消失了，说明这次是真的没搜到，而不是"搜到了但更贵"。
@@ -109,13 +107,178 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pykep as pk
 import pygmo as pg
+from types import SimpleNamespace
 
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
 MJD2000 = 51544.5
+# pykep 自身的 MJD2000 零点（2000-01-01 00:00 对应的 MJD），2.x 与 3.x 相同。
+# 依据 pykep 2.6 源码 core_functions/convert_dates.hpp：mjd20002mjd(in) = in + 51544。
+PK_MJD2000_BASE = 51544.0
+
+# ---------------------------------------------------------------------------
+# pykep 版本自适应层（鸭子类型能力探测，不依赖 __version__ 字符串）
+# ---------------------------------------------------------------------------
+#   pykep 3.x : pk.udpla.jpl_lp(name) -> pk.planet(udpla)；lambert 解是 .v0/.v1
+#               属性；propagate_lagrangian 打包 [r,v],tof,mu；
+#               lambert_problem 接受关键字参数；epoch(0).jd = 2451544.5
+#   pykep 2.x : pk.planet.jpl_lp(name)；lambert 解是 get_v1()/get_v2() 方法；
+#               propagate_lagrangian 分参数 r,v,tof,mu；
+#               lambert_problem 只接受位置参数；epoch(0).jd = 2451544.5
+#   历元约定：两版 pykep 的 MJD2000 零点都是 2000-01-01 00:00
+#   （MJD 51544.0 / JD 2451544.5）。pykep 2.6 源码 convert_dates.hpp 写明
+#   mjd20002jd(in)=in+2451544.5、mjd20002mjd(in)=in+51544；pykep 3.0.1
+#   pykep 零点为 jd=2451544.5 / mjd=51544.0；本脚本 MJD2000=51544.5 是标准
+#   J2000（当天 12:00），与 pykep 相差 0.5 d，故导出补偿取 -0.5 d，与版本无关。
+# planet 的 mu_central_body / mu_self / radius 两版都是属性；为兼容个别变体，
+# 统一用 _pval 兼容「属性 / get_xxx() 方法」两种形态。
+_PK3 = bool(hasattr(pk, "udpla") and hasattr(pk.udpla, "jpl_lp"))
+_PK2 = bool(hasattr(pk.planet, "jpl_lp"))
+if not (_PK3 or _PK2):
+    raise RuntimeError("无法识别 pykep 版本：既没有 pk.udpla.jpl_lp (3.x)，"
+                       "也没有 pk.planet.jpl_lp (2.x)")
+
+
+def pk_api_branch():
+    """返回当前 pykep 的 API 分支名，供日志/排错用。"""
+    return "3.x/udpla" if _PK3 else "2.x/planet.jpl_lp"
+
+
+def _make_planet(name):
+    """构造 jpl_lp 行星，自动适配 pykep 2.x / 3.x。"""
+    if _PK3:
+        return pk.planet(pk.udpla.jpl_lp(name))
+    return pk.planet.jpl_lp(name)
+
+
+def _pval(planet, attr):
+    """planet 的 mu_central_body / mu_self / radius：属性或 get_xxx() 方法都吃。"""
+    v = getattr(planet, attr, None)
+    if v is None:
+        v = getattr(planet, "get_" + attr, None)
+    if v is None:
+        raise RuntimeError("pykep planet 缺少 %s / get_%s" % (attr, attr))
+    return float(v() if callable(v) else v)
+
+
+def _mu_sun():
+    """太阳引力常数，兼容 pk.MU_SUN / pk.core.MU_SUN。"""
+    v = getattr(pk, "MU_SUN", None)
+    if v is None:
+        v = getattr(getattr(pk, "core", object()), "MU_SUN", None)
+    if v is None:
+        v = 1.32712440018e20          # DE421/DE430 标准值 m^3/s^2
+    return float(v() if callable(v) else v)
+
+
+def _epoch_jd0():
+    """pk.epoch(0) 的真实 JD。.jd / .mjd / .mjd2000 都可能是属性或方法。"""
+    e = pk.epoch(0.0)
+    for attr, off in (("jd", 0.0), ("mjd", 2400000.5)):
+        v = getattr(e, attr, None)
+        if v is not None:
+            return float(v() if callable(v) else v) + off
+    v = getattr(e, "mjd2000", 0.0)
+    t = float(v() if callable(v) else v)
+    return 2400000.5 + PK_MJD2000_BASE + t   # 退路：按 pykep 自身的 MJD2000 零点
+
+
+def _auto_epoch_shift():
+    """对表探测本机 pykep 的历元零点差（天），仅用于诊断/校验。
+
+    pykep 世界参数 t 的几何，真实发生在 MJD = (pk.epoch(0).jd - 2400000.5) + t；
+    脚本却用 t + MJD2000 命名。两者之差即需补偿的量：
+      pykep 3.0.1 : epoch(0).jd = 2451544.5 -> MJD 51544.0 -> -0.5 d
+      pykep 2.6   : epoch(0).jd = 2451544.5 -> MJD 51544.0 -> -0.5 d
+    两版都得到 -0.5 d，所以 EPOCH_SHIFT 默认值固定为 -0.5，不由本函数决定；
+    本函数只在 main 里比对，万一遇到零点不同的特殊构建会给出告警，由使用者
+    用 --epoch-shift 手动指定，避免把 -0.5 静默改成 0。
+    注意：jpl_lp 低精度根数相对 DE421 的额外模型差 (~7000 km) 不是时间平移，
+    不在本补偿范围内，由 step6 桥接吸收。
+    """
+    return round(_epoch_jd0() - 2400000.5 - MJD2000, 9)
+
+
+def _lambert_solutions(lp):
+    """取 (v0_list, v1_list)：3.x 属性 / 2.x 方法，多种命名都探测。"""
+    if hasattr(lp, "v0") and hasattr(lp, "v1"):
+        return lp.v0, lp.v1                        # pykep 3.x
+    for a, b in (("get_v1", "get_v2"),            # pykep 2.x 常见
+                 ("get_v0", "get_v1")):            # 部分 2.x 变体
+        if hasattr(lp, a) and hasattr(lp, b):
+            return getattr(lp, a)(), getattr(lp, b)()
+    raise RuntimeError("无法识别 pykep lambert_problem 的解接口")
+
+
+def propagate_lag(r0, v0, tof, mu):
+    """Lagrangian 传播：3.x 打包 [r,v] / 2.x 分参数 r,v；异常再兜底一次。"""
+    packed = [list(r0), list(v0)]
+    split = (list(r0), list(v0), float(tof), mu)
+
+    def first():
+        if _PK3:
+            return pk.propagate_lagrangian(packed, float(tof), mu)
+        return pk.propagate_lagrangian(*split)
+
+    def second():
+        if _PK3:
+            return pk.propagate_lagrangian(*split)
+        return pk.propagate_lagrangian(packed, float(tof), mu)
+
+    try:
+        return first()
+    except (TypeError, AttributeError):
+        return second()
+
+
+# ---- 两种历表模式各自的导出历元补偿（天）----------------------------------
+# 与 step11 的时间口径对齐：GMAT UTCModJulian = JD_UTC - 2430000，
+# 而标准 MJD = JD_UTC - 2400000.5，故 UTCModJulian = 标准MJD - 29999.5。
+# pykep 世界参数 t 的零点是 MJD 51544.0（epoch(0).jd=2451544.5），
+# 脚本的 MJD2000=51544.5 是标准 J2000 noon 基，两者差 0.5 d，导出要减掉。
+#
+# 两种历表模式各用独立的历元补偿变量：
+#   EPOCH_SHIFT1 : jpl_lp 模式（pykep 低精度历表）
+#   EPOCH_SHIFT2 : de421  模式（DE421 同源查询）
+# 星历查询与导出均对齐到 pykep 零点 51544.0，两变量都取 -0.5，
+# 使同一组染色体在两种模式下得到同一物理历元。
+EPOCH_SHIFT1 = -0.5   # jpl_lp
+EPOCH_SHIFT2 = -0.5   # de421（同源，与 jpl_lp 同一物理历元）
+_CUR_EPH_KIND = "jpl_lp"      # 由 set_eph_kind() 在 build_problem/main 里设置
+
+
+def set_eph_kind(kind):
+    """记录当前搜索/复放用的历表模式（'jpl_lp' / 'de421'）。"""
+    global _CUR_EPH_KIND
+    _CUR_EPH_KIND = "de421" if kind == "de421" else "jpl_lp"
+
+
+def epoch_shift(kind=None):
+    """当前历表模式的节点历元补偿（天）：jpl_lp->EPOCH_SHIFT1, de421->EPOCH_SHIFT2。"""
+    k = kind or _CUR_EPH_KIND
+    return EPOCH_SHIFT2 if k == "de421" else EPOCH_SHIFT1
+
+
+def set_epoch_shift(kind, val):
+    """--epoch-shift 手动覆盖指定模式的补偿（两种模式互相独立）。"""
+    global EPOCH_SHIFT1, EPOCH_SHIFT2
+    if kind == "de421":
+        EPOCH_SHIFT2 = float(val)
+    else:
+        EPOCH_SHIFT1 = float(val)
+
+
+# step11 时间/文昌约定
+GMAT_UTC_MODJULIAN_BASE = 2430000.0   # GMAT UTCModJulian 起点（JD）
+STD_MJD_BASE = 2400000.5              # 标准 MJD 起点（JD）
+UTC_MODJULIAN_OFFSET = GMAT_UTC_MODJULIAN_BASE - STD_MJD_BASE   # = 29999.5
+INC_WENCHANG = 19.6145                # 文昌纬度 (deg)
+T_LEO_MIN = 88.3                      # 200 km 圆轨道周期 (min)
+ASCENT_MIN = 13.0                     # 上升段时间 (min)，长五二级一次关机 T+13min（step11 口径）
+
 DAY = 86400.0
-MU_SUN = pk.MU_SUN                 # m^3/s^2
+MU_SUN = _mu_sun()                 # m^3/s^2
 KMS = 1e-3                         # m/s -> km/s
 AU = 1.495978707e11                # m
 OBLIQUITY = math.radians(23.4392911)
@@ -175,14 +338,16 @@ def lambert_all(r0, r1, tof_days, mu, revs):
     if tof_days <= 0:
         return []
     try:
+        # 位置参数：pykep 2.x 不接受 cw=/multi_revs= 关键字，3.x 两者都可
         lp = pk.lambert_problem(list(r0), list(r1), tof_days * DAY, mu,
-                                cw=False, multi_revs=int(revs))
+                                False, int(revs))
+        v0s, v1s = _lambert_solutions(lp)     # 3.x .v0/.v1 或 2.x get_v1()/get_v2()
     except Exception:
         return []
     out = []
-    for k in range(len(lp.v0)):
-        v0 = np.asarray(lp.v0[k], float)
-        v1 = np.asarray(lp.v1[k], float)
+    for k in range(len(v0s)):
+        v0 = np.asarray(v0s[k], float)
+        v1 = np.asarray(v1s[k], float)
         if np.all(np.isfinite(v0)) and np.all(np.isfinite(v1)):
             out.append((k, v0, v1))
     return out
@@ -270,10 +435,10 @@ class PureMGA:
                  vinf_dep_max=None, vinf_arr_max=None, max_combos=64,
                  kmax=None, dsm_max_mps=0.0):
         self.names = list(names)
-        self.seq = [pk.planet(pk.udpla.jpl_lp(n)) for n in names]
-        self.mu = float(self.seq[0].mu_central_body)
-        self.mu_self = [float(p.mu_self) for p in self.seq]
-        self.radius = [float(p.radius) for p in self.seq]
+        self.seq = [_make_planet(n) for n in names]
+        self.mu = _pval(self.seq[0], "mu_central_body")
+        self.mu_self = [_pval(p, "mu_self") for p in self.seq]
+        self.radius = [_pval(p, "radius") for p in self.seq]
         self.t0_bounds = tuple(float(v) for v in t0_bounds)
         self.tof_bounds = [(float(a), float(b)) for a, b in tof_bounds]
         self.n_legs = len(names) - 1
@@ -283,9 +448,9 @@ class PureMGA:
         self.branch = list(branch) if branch else ["auto"] * self.n_legs
         self.rp_min = dict()
         # 先按"飞越节点"（1..n-2）填，再给从没当过飞越的星补 inf。
-        # 旧写法按位置判"出发/到达 = inf"，序列末尾又是同一颗星时
-        # （earth,venus,earth,earth —— 末段就是谐振自由返回）会把地球
-        # 先写 6578 再被 inf 覆盖，打靶层于是认为地球不能转 → 全族 nan。
+        # 按天体名而非位置归属：序列末段与首段同为地球时
+        # （earth,venus,earth,earth —— 谐振自由返回），近地点半径取该天体的
+        # 数值；从不当飞越的出发/到达端才补 inf。
         for i in range(1, len(names) - 1):
             n = names[i]
             alt = DEFAULT_RP_ALT.get(n, 200.0)
@@ -304,7 +469,7 @@ class PureMGA:
         # 学的就是 FEX-Skipping_stone 的做法：同体腿的"谐振返回"不是一种特殊腿，
         # 只是一条 TOF 自由、绕 k 圈的**普通 Lambert 腿**；行星那边走了 j 圈是
         # 解完才知道的输出量，不是约束。于是三件事同时解决：
-        #   * 位置命中由 Lambert 保证（不再有 400 km 的地板）；
+        #   * 位置命中由 Lambert 保证；
         #   * 直飞（k=0）与谐振返回（k≥1）在同一次搜索里竞争，不用声明；
         #   * 任何序列、任何腿（包括第 0 段）都能谐振，没有"第 0 段不许谐振"的补丁。
         # kmax[i] = 该段允许的最大圈数；=0 表示该段沿用 --revs 的固定值。
@@ -332,7 +497,7 @@ class PureMGA:
         self.feas_tol = self.dsm_tol if self.dsm_max_mps > 0 else 1e-3
         # 打靶热启动缓存（键 = (段号, 圈数基因)）：DE 的相邻个体在 x 空间里很近，
         # 上一次的 (δ,ψ,τ) 通常 30 次迭代内就能收敛，省掉 12 个冷启动。
-        # 键里必须带 k：否则 k 基因在种群间来回翻时缓存会互相冲掉（实测慢 4 倍）。
+        # 键里必须带 k：否则 k 基因在种群间来回翻时缓存会互相冲掉。
         self._shot_mem = {}
 
     # -- pygmo 接口 ---------------------------------------------------------
@@ -592,8 +757,7 @@ class PureMGA:
             dd, psi, tau = float(z[0]), float(z[1]), float(z[2])
             u = cone_dir(a_hat, dd)(psi)
             vsc = v0 + u * nv                                # |v∞out|=|v∞in| 由构造保证
-            rr, vv = pk.propagate_lagrangian([list(r0), list(vsc)],
-                                             tau * DAY, self.mu)
+            rr, vv = propagate_lag(r0, vsc, tau * DAY, self.mu)
             rb, vb = tgt.eph(pk.epoch(t_node + tau))
             return (np.asarray(rr, float) - np.asarray(rb, float)) * KMS, \
                 np.asarray(vv, float), vsc, dd, psi, tau
@@ -655,7 +819,7 @@ class PureMGA:
             return None
         # 多起点只负责"找对支"，选中之后再收紧一次（FEX 的全局→局部分层）。
         # 注意：转移角≈0° 时这一支的 ‖f‖ 有一个几百 km 的地板（光滑、对预算
-        # 不敏感），所以命中残差记进目标函数当软罚，不再当硬门——
+        # 不敏感），所以命中残差记进目标函数当软罚——
         # 真要落地就靠 --dsm-max 那 1~3 m/s 的关闭脉冲吸收。
         try:
             sol = least_squares(resid, [best[1]["delta"], best[1]["psi"],
@@ -787,12 +951,12 @@ class PureMGA:
         nodes = dict(
             departure=dict(
                 body=names[0],
-                epoch_mjd=float(ep[0] + MJD2000),
+                epoch_mjd=float(ep[0] + MJD2000 + epoch_shift(self.eph_kind)),
                 vinf_km_s=[float(q) for q in
                            (V[0][0] - self.seq[0].eph(pk.epoch(ep[0]))[1]) * KMS]),
             flybys=[],
             dsms=[None] * self.n_legs,
-            arrival=dict(epoch_mjd=float(ep[-1] + MJD2000),
+            arrival=dict(epoch_mjd=float(ep[-1] + MJD2000 + epoch_shift(self.eph_kind)),
                          target=names[-1]),
             meta=dict(
                 source="step8 pure MGA (ballistic flybys; DSM only if --dsm-max)",
@@ -839,7 +1003,7 @@ class PureMGA:
                 return None
             tout = self._soi_exit_days(i, float(ft["rp_req"]),
                                        float(np.linalg.norm(vi_ref[i])))
-            return dict(epoch_mjd=float(ep[i] + MJD2000 + tout),
+            return dict(epoch_mjd=float(ep[i] + MJD2000 + epoch_shift(self.eph_kind) + tout),
                         dv_km_s=[float(q) for q in ft["dv_vec"]],
                         dv_mag_m_s=float(ft["dv"] * 1e3),
                         soi_exit_days=float(tout),
@@ -858,7 +1022,7 @@ class PureMGA:
             vo = (V[i][0] - np.asarray(vb, float)) * KMS
             nodes["flybys"].append(dict(
                 body=names[i],
-                epoch_mjd=float(ep[i] + MJD2000),
+                epoch_mjd=float(ep[i] + MJD2000 + epoch_shift(self.eph_kind)),
                 vinf_in_km_s=[float(q) for q in vi],
                 vinf_out_km_s=[float(q) for q in vo],
                 rp_km=float(ft["rp_req"]),
@@ -867,6 +1031,39 @@ class PureMGA:
                 turn_max_deg=float(math.degrees(ft["dmax"])),
                 defect_m_s=float(ft["dv"] * 1e3),
             ))
+        # step11 时间口径：GMAT UTCModJulian = 标准MJD - 29999.5
+        # （UTCModJulian 起点 JD 2430000.0，标准 MJD 起点 JD 2400000.5）。
+        # 给每个带 epoch_mjd 的节点补一个 UTCModJulian 字段，供 GMAT 直接填历元；
+        # 坐标系为 J2000/ICRF 赤道惯性系（与 step11 的可导入状态一致）。
+        def _add_utcmodjulian(node):
+            if isinstance(node, dict) and "epoch_mjd" in node:
+                node["epoch_utcmodjulian"] = float(node["epoch_mjd"] - UTC_MODJULIAN_OFFSET)
+            return node
+        _add_utcmodjulian(nodes["departure"])
+        _add_utcmodjulian(nodes["arrival"])
+        for _fb in nodes["flybys"]:
+            _add_utcmodjulian(_fb)
+        for _ds in nodes["dsms"]:
+            _add_utcmodjulian(_ds)
+        # step11 文昌上升段时序对齐：step8 的 t_launch_utc 是入轨点（测站过顶）
+        # 时刻，TMI 点火 = t_launch_utc + coast；step11 定义
+        # 起飞 liftoff = 点火 − coast − 上升段(13 min) = 入轨时刻 − 13 min。
+        # 补 ascent_min / liftoff_utc / burn_utc 字段，不改原求解与结论。
+        _wc = nodes["meta"].get("wenchang")
+        if isinstance(_wc, dict) and _wc.get("ok"):
+            from datetime import datetime as _dt, timedelta as _td
+            _burn = _wc.get("t_launch_utc")       # step8 口径：入轨(测站过顶)时刻
+            try:
+                _burn_dt = _dt.strptime(_burn, "%Y-%m-%d %H:%M:%S")
+                _wc["ascent_min"] = float(ASCENT_MIN)
+                _wc["burn_utc"] = _burn                    # 入轨→滑行→TMI 点火的钟锚
+                _wc["liftoff_utc"] = (_burn_dt - _td(minutes=ASCENT_MIN)).strftime("%Y-%m-%d %H:%M:%S")
+                _wc["timing_convention"] = ("step11: liftoff = burn - coast - ascent(%.1f min); "
+                                            "t_launch_utc is the injection-site overhead epoch") % ASCENT_MIN
+            except (TypeError, ValueError):
+                pass
+        nodes["meta"]["coordinate_system"] = "J2000/ICRF equatorial inertial (km, km/s)"
+        nodes["meta"]["utcmodjulian_def"] = "GMAT UTCModJulian = JD_UTC - 2430000 = std_MJD - 29999.5"
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(nodes, fh, indent=1, ensure_ascii=False)
         return nodes, path
@@ -876,56 +1073,70 @@ class PureMGA:
 # SLSQP 精修：把飞越模长差当等式约束
 # ---------------------------------------------------------------------------
 def polish(prob: PureMGA, res, maxiter=300):
-    """在 DE 冠军附近解一个带约束的 NLP，把缺陷压到机器精度。"""
+    """在 DE 冠军附近解一个带约束的 NLP，把缺陷压到机器精度。
+    圈数基因钉死位不进 SLSQP（lb=ub 会使数值雅可比 0/0）；evaluate 异常
+    一律回大罚值，不让 NaN 进雅可比。
+    """
     try:
         from scipy.optimize import minimize
     except Exception:
         return res
+    x0_raw = res.get("x") if hasattr(res, "get") else None
+    if x0_raw is None:
+        print("[polish] 冠军不是有效解（reason=%s），跳过精修" % res.get("reason"))
+        return res
     combo = res.get("combo")
-    x0 = np.asarray(res["x"], float)
+    x0 = np.asarray(x0_raw, float)
     lb, ub = prob.get_bounds()
     lb = np.asarray(lb, float).copy()
     ub = np.asarray(ub, float).copy()
-    # 圈数基因是整数，SLSQP 对它们没有意义：钉死在冠军值上（上下界都设成它）。
     for gi, _leg in prob.k_gene:
         lb[gi] = ub[gi] = float(x0[gi])
+    # 只把自由变量交给 SLSQP；钉死的位在包装层里回填
+    free = [i for i in range(x0.size) if ub[i] > lb[i] + 1e-12]
+    xf0 = x0[free]
 
-    def unpack(x):
-        r = prob.evaluate(x, combo=combo)
-        return r
+    def unpack(xf):
+        x = x0.copy()
+        x[free] = xf
+        try:
+            r = prob.evaluate(x, combo=combo)
+        except Exception:
+            return None
+        return r if (r is not None and r.get("ok")) else None
 
-    def obj(x):
-        r = unpack(x)
-        if not r.get("ok"):
-            return 1e6
-        return prob.w_dep * r["vd"] + prob.w_arr * r["va"]
+    def obj(xf):
+        r = unpack(xf)
+        return 1e6 if r is None else prob.w_dep * r["vd"] + prob.w_arr * r["va"]
 
-    def eq(x):
-        r = unpack(x)
-        if not r.get("ok"):
+    def eq(xf):
+        r = unpack(xf)
+        if r is None:
             return np.ones(prob.n_legs - 1) * 1e3
-        # 无量纲化：模长平方差 / 模长平方和
-        return np.array([(f["vinf_in"] ** 2 - f["vinf_out"] ** 2)
-                         / (f["vinf_in"] ** 2 + f["vinf_out"] ** 2 + 1e-12)
+        return np.array([(f["vinf_in"] ** 2 - f["vinf_out"] ** 2) /
+                         (f["vinf_in"] ** 2 + f["vinf_out"] ** 2 + 1e-12)
                          for f in r["det"]], float)
 
-    def ineq(x):
-        r = unpack(x)
-        if not r.get("ok"):
+    def ineq(xf):
+        r = unpack(xf)
+        if r is None:
             return -np.ones(prob.n_legs - 1) * 1e3
-        return np.array([(f["rp_req"] - prob.rp_min[f["body"]])
-                         / prob.rp_min[f["body"]] for f in r["det"]], float)
+        return np.array([(f["rp_req"] - prob.rp_min[f["body"]]) /
+                         prob.rp_min[f["body"]] for f in r["det"]], float)
 
     cons = [dict(type="eq", fun=eq)]
     if prob.n_legs > 1:
         cons.append(dict(type="ineq", fun=ineq))
     try:
-        sol = minimize(obj, x0, method="SLSQP", bounds=list(zip(lb, ub)),
+        sol = minimize(obj, xf0, method="SLSQP",
+                       bounds=list(zip(lb[free], ub[free])),
                        constraints=cons,
                        options=dict(maxiter=maxiter, ftol=1e-10, disp=False))
-        cand = prob.evaluate(sol.x, combo=combo)
+        x = x0.copy()
+        x[free] = sol.x
+        cand = prob.evaluate(x, combo=combo)
         j_phys = lambda r: prob.w_dep * r["vd"] + prob.w_arr * r["va"]
-        if (cand.get("ok") and cand.get("feasible")
+        if (cand is not None and cand.get("ok") and cand.get("feasible")
                 and j_phys(cand) <= j_phys(res) * 1.01 + 1e-6):
             return cand
     except Exception as exc:
@@ -1001,8 +1212,8 @@ def _collect_families(prob, runs):
     """把各岛末种群按"圈数签名"归族，每族取 f 最小的一条再精算一次。
 
     为什么要这张表：SADE 只报冠军，冠军只说明它选了哪一支（直飞 / 1:1 / 2:1…），
-    不说明另一支没被搜过。谐振族一旦在种群里绝迹，日志上看不出来——
-    等换个子窗口它又冒出来，就会误判成"上次算错了"。族谱表就是防这个的。
+    不反映其他分支的搜索情况。谐振族可能在种群中暂时绝迹而不体现在日志里，
+    换子窗口后又出现。族谱表按圈数签名归族，逐族精算后保留候选解。
     """
     best, count = {}, {}
     for _res, xs, fs in runs:
@@ -1111,32 +1322,214 @@ def run_opt(prob, pop_size=160, gen=600, seed=1, islands=1,
 
 
 # ---------------------------------------------------------------------------
-# 文昌发射几何（复用 step1）
+# 文昌发射几何：仅用标准库与 numpy，计算发射窗口与定时闭合。
 # ---------------------------------------------------------------------------
+_WC_MU_EARTH = 398600.4418
+_WC_R_EARTH = 6378.137
+_WC_R_SOI = 9.24e5
+_WC_J2000 = datetime(2000, 1, 1, 12, 0, 0)
+_WC_WENCHANG = (19.6145, 110.9518)
+_WC_AZ_LO, _WC_AZ_HI = 90.0, 175.0
+_WC_SCAN_PRE_H, _WC_SCAN_POST_H = 30.0, 42.0
+_WC_GEO_CACHE = []
+
+
+def _wc_unit(v):
+    return v / np.linalg.norm(v)
+
+
+def _wc_wrap360(x):
+    return float(x) % 360.0
+
+
+def _wc_julian_date(t):
+    return (t - _WC_J2000).total_seconds() / 86400.0 + 2451545.0
+
+
+def _wc_gmst_deg(t):
+    d = _wc_julian_date(t) - 2451545.0
+    T = d / 36525.0
+    g = (280.46061837 + 360.98564736629 * d
+         + 0.000387933 * T * T - T ** 3 / 38710000.0)
+    return g % 360.0
+
+
+def _wc_build_hyperbola(vinf_vec, rp):
+    v = np.asarray(vinf_vec, dtype=float)
+    vm = float(np.linalg.norm(v))
+    if vm <= 0:
+        raise ValueError("|V∞| 必须为正")
+    s = v / vm
+    mu = _WC_MU_EARTH
+    e = 1.0 + rp * vm ** 2 / mu
+    p = rp * (1.0 + e)
+    a = -mu / vm ** 2
+    vp = math.sqrt(mu * p) / rp
+    nu_inf = math.acos(-1.0 / e)
+    ch = (_WC_R_SOI / abs(a) + 1.0) / e
+    Hh = math.acosh(max(1.0, ch))
+    Mh = e * math.sinh(Hh) - Hh
+    t_soi = Mh * math.sqrt(abs(a) ** 3 / mu)
+    return SimpleNamespace(
+        vinf_vec=v, vinf=vm, s=s, rp=rp, e=e, p=p, a=a,
+        ra_deg=math.degrees(math.atan2(s[1], s[0])) % 360.0,
+        dec_deg=math.degrees(math.asin(max(-1.0, min(1.0, float(s[2]))))),
+        vp=vp, vc=math.sqrt(mu / rp), nu_inf_deg=math.degrees(nu_inf),
+        period_min=2.0 * math.pi * math.sqrt(rp ** 3 / mu) / 60.0,
+        t_soi_h=t_soi / 3600.0)
+
+
+def _wc_site_state(t, lat_deg, lon_deg):
+    al = math.radians(_wc_wrap360(_wc_gmst_deg(t) + lon_deg))
+    ph = math.radians(lat_deg)
+    r = np.array([math.cos(ph) * math.cos(al),
+                  math.cos(ph) * math.sin(al), math.sin(ph)])
+    z = np.array([0.0, 0.0, 1.0])
+    east = _wc_unit(np.cross(z, r))
+    north = _wc_unit(np.cross(r, east))
+    return r, north, east
+
+
+def _wc_geometry_at(hyp, t, lat_deg, lon_deg, branch):
+    r_s, north, east = _wc_site_state(t, lat_deg, lon_deg)
+    s = hyp.s
+    n = np.cross(r_s, s)
+    nn = float(np.linalg.norm(n))
+    if nn < 1e-9:
+        return None
+    n = branch * n / nn
+    i = math.acos(max(-1.0, min(1.0, float(n[2]))))
+    raan = math.atan2(n[0], -n[1])
+    P0 = np.array([math.cos(raan), math.sin(raan), 0.0])
+    Q0 = np.cross(n, P0)
+    nu_inf = math.radians(hyp.nu_inf_deg)
+    p_hat = _wc_unit(math.cos(nu_inf) * s - math.sin(nu_inf) * np.cross(n, s))
+    q_hat = np.cross(n, p_hat)
+    ph_site = math.atan2(float(r_s @ q_hat), float(r_s @ p_hat))
+    du = _wc_wrap360(math.degrees(-ph_site))
+    coast = du / 360.0 * hyp.period_min
+    vh = _wc_unit(np.cross(n, r_s))
+    az = _wc_wrap360(math.degrees(math.atan2(float(vh @ east),
+                                             float(vh @ north))))
+    return SimpleNamespace(t_launch=t, branch=branch, inc_deg=math.degrees(i),
+                           coast_min=coast, az_deg=az)
+
+
+def _wc_prograde_at(hyp, t, lat, lon):
+    for br in (+1, -1):
+        g = _wc_geometry_at(hyp, t, lat, lon, br)
+        if g is not None and g.inc_deg <= 90.0:
+            return g
+    return None
+
+
+def _wc_daily_window(hyp, t_tmi, lat, lon, dep, az_lo=None, az_hi=None,
+                     step_min=1.0, pre_h=None, post_h=None):
+    az_lo = _WC_AZ_LO if az_lo is None else az_lo
+    az_hi = _WC_AZ_HI if az_hi is None else az_hi
+    pre_h = _WC_SCAN_PRE_H if pre_h is None else pre_h
+    post_h = _WC_SCAN_POST_H if post_h is None else post_h
+    t0 = t_tmi - timedelta(hours=pre_h)
+    t1 = t_tmi + timedelta(hours=post_h)
+    n = int((t1 - t0).total_seconds() // 60 // step_min)
+    samples = []
+    for k in range(n + 1):
+        t = t0 + timedelta(minutes=k * step_min)
+        g = _wc_prograde_at(hyp, t, lat, lon)
+        ok = g is not None and az_lo <= g.az_deg <= az_hi
+        samples.append((t, ok, g))
+    raw = []
+    k = 0
+    while k < len(samples):
+        if not samples[k][1]:
+            k += 1
+            continue
+        j = k
+        while j + 1 < len(samples) and samples[j + 1][1]:
+            j += 1
+        seg = [samples[m][2] for m in range(k, j + 1) if samples[m][2]]
+        if seg:
+            gb = min(seg, key=lambda x: x.inc_deg)
+            raw.append(SimpleNamespace(t_open=samples[k][0], t_close=samples[j][0],
+                                       t_opt=gb.t_launch, i_opt=gb.inc_deg,
+                                       az_opt=gb.az_deg, coast_opt=gb.coast_min))
+        k = j + 1
+    refined = []
+    for w in raw:
+        lo, hi = w.t_open, w.t_close
+        def i_at(t, _lat=lat, _lon=lon):
+            g = _wc_prograde_at(hyp, t, _lat, _lon)
+            return 1e9 if g is None else g.inc_deg
+        for _ in range(60):
+            m1 = lo + (hi - lo) / 3
+            m2 = hi - (hi - lo) / 3
+            if i_at(m1) < i_at(m2):
+                hi = m2
+            else:
+                lo = m1
+        t_opt = lo + (hi - lo) / 2
+        g = _wc_prograde_at(hyp, t_opt, lat, lon)
+        if g:
+            refined.append(SimpleNamespace(t_open=w.t_open, t_close=w.t_close,
+                                           t_opt=g.t_launch, i_opt=g.inc_deg,
+                                           az_opt=g.az_deg, coast_opt=g.coast_min))
+    m = timedelta(minutes=2 * step_min)
+    full = [w for w in refined if w.t_open > t0 + m and w.t_close < t1 - m]
+    if not full:
+        full = refined
+    def soi_gap(w):
+        t_soi = (w.t_opt + timedelta(minutes=w.coast_opt)
+                 + timedelta(hours=hyp.t_soi_h))
+        return abs((t_soi - dep).total_seconds())
+    full.sort(key=soi_gap)
+    return full
+
+
+def _wc_state_from_plane(hyp, n):
+    n = _wc_unit(n)
+    if n[2] < 0:
+        n = -n
+    nu = math.radians(hyp.nu_inf_deg)
+    p_hat = _wc_unit(math.cos(nu) * hyp.s - math.sin(nu) * np.cross(n, hyp.s))
+    q_hat = np.cross(n, p_hat)
+    return hyp.rp * p_hat, hyp.vp * q_hat
+
+
 def load_step1():
-    import importlib.util
-    here = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(here, "step1_发射窗口与上升段闭合.py")
-    spec = importlib.util.spec_from_file_location("step1_geo", path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["step1_geo"] = mod
-    spec.loader.exec_module(mod)
+    """返回文昌几何模块（SimpleNamespace）。
+
+    暴露 WENCHANG / R_SOI / AZ_LO / AZ_HI 常量与 build_hyperbola /
+    daily_window / prograde_at 函数；进程内缓存避免反复重建。
+    """
+    if _WC_GEO_CACHE:
+        return _WC_GEO_CACHE[0]
+    mod = SimpleNamespace(
+        WENCHANG=_WC_WENCHANG, R_SOI=_WC_R_SOI,
+        AZ_LO=_WC_AZ_LO, AZ_HI=_WC_AZ_HI,
+        SCAN_PRE_H=_WC_SCAN_PRE_H, SCAN_POST_H=_WC_SCAN_POST_H,
+        build_hyperbola=_wc_build_hyperbola,
+        daily_window=_wc_daily_window,
+        prograde_at=_wc_prograde_at,
+        site_state=_wc_site_state,
+        geometry_at=_wc_geometry_at,
+        state_from_plane=_wc_state_from_plane)
+    _WC_GEO_CACHE.append(mod)
     return mod
 
 
 def wenchang_check(res, prob: PureMGA, rp_launch=6700.0, coast_max=30.0):
-    """用 step1 的平面几何判断这个出发 v∞ 文昌能不能打。
+    """用平面几何判断这个出发 v∞ 文昌能不能打。
 
     返回：最小倾角、最佳方位角、发射时刻、滑行时间、SOI 相对出发的偏移。
     """
     try:
         s1 = load_step1()
     except Exception as exc:
-        return dict(ok=None, err="step1 载入失败: %s" % exc)
+        return dict(ok=None, err="文昌几何模块载入失败: %s" % exc)
     vinf_ecl = (res["legs"][0][0]
                 - prob.seq[0].eph(pk.epoch(res["epoch_mjd2000"][0]))[1]) * KMS
     vinf_eq = ecl_to_eq(vinf_ecl)
-    t_dep = mjd_to_utc(res["epoch_mjd2000"][0] + MJD2000).replace(tzinfo=None)
+    t_dep = mjd_to_utc(res["epoch_mjd2000"][0] + PK_MJD2000_BASE).replace(tzinfo=None)
     try:
         hyp = s1.build_hyperbola(vinf_eq, rp_launch)
         wins = s1.daily_window(hyp, t_dep, s1.WENCHANG[0], s1.WENCHANG[1],
@@ -1153,16 +1546,19 @@ def wenchang_check(res, prob: PureMGA, rp_launch=6700.0, coast_max=30.0):
     # daily_window 返回的列表已按"SOI 穿越 ≈ 出发历元"排序，wins[0] 是定时闭合最好的
     best = wins[0]
     lowest = min(wins, key=lambda w: w.i_opt)
-    # step1 的"能发"口径除了走廊还要滑行短：默认 ≤30 min。
+    # "能发射"判据除走廊外还要求滑行短：默认 ≤30 min。
     # 这里把两条都写进结果，ok=几何可行，launchable=几何+滑行都过。
     short = [w for w in wins if w.coast_opt <= coast_max]
     # 定时闭合残差：发射 → 滑行 → 出 SOI 是否正好落在出发历元 t_dep。
-    # 这一项就是 step1 里"低倾角发射时出 SOI 比 departure 早/晚几个小时"的那个差，
+    # 这一项是低倾角发射时出 SOI 相对 departure 的时间差，
     # step8 的 t0 是行星中心历元（纯 MGA 的约定），到 SOI 出口那 ~2.5 d 不建模，
-    # 所以必须单独报出来，别让"走廊 ok"冒充"能发"。
+    # 故该残差与"走廊 ok"分开报告，作为可发射性的独立判据。
+    vinf_kms = float(np.linalg.norm(vinf_eq))
+    soi_km = float(getattr(s1, "R_SOI", 9.24e5))
+    t_anchor = t_dep + timedelta(seconds=soi_km / vinf_kms)
     gap_min = float((best.t_opt + timedelta(minutes=best.coast_opt)
                      + timedelta(hours=float(getattr(hyp, "t_soi_h", 0.0)))
-                     - t_dep).total_seconds() / 60.0)
+                     - t_anchor).total_seconds() / 60.0)
     return dict(ok=True, vinf_km_s=float(np.linalg.norm(vinf_eq)),
                 dec_deg=float(hyp.dec_deg), ra_deg=float(hyp.ra_deg),
                 t_launch_utc=best.t_opt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1188,7 +1584,7 @@ def launch_closure(res, prob: PureMGA, coast_max=30.0, back_days=3.0,
 
     和 `wenchang_check` 的分工：
       · wenchang_check 取"窗口里最省倾角"的那一刻，那一刻的 SOI 出口一般
-        不在 t_dep 上（实测差 +1.3~2.0 d）——它回答的是"这个 v∞ 能不能打"；
+        不在 t_dep 上——它回答的是"这个 v∞ 能不能打"；
       · 这里换一个问法：在窗口里找**恰好**让 SOI 出口落在 t_dep 的发射时刻。
         滑行 coast 是发射时刻的函数（入轨点→近心点的停泊轨道相位），所以
         方程 f(t) = (t − t_TMI) + coast(t) = 0 每小时有唯一根，扫描+二分即可。
@@ -1200,17 +1596,20 @@ def launch_closure(res, prob: PureMGA, coast_max=30.0, back_days=3.0,
     try:
         s1 = load_step1()
     except Exception as exc:
-        return dict(ok=None, err="step1 载入失败: %s" % exc)
+        return dict(ok=None, err="文昌几何模块载入失败: %s" % exc)
     vinf_ecl = (res["legs"][0][0]
                 - prob.seq[0].eph(pk.epoch(res["epoch_mjd2000"][0]))[1]) * KMS
     vinf_eq = ecl_to_eq(vinf_ecl)
-    t_dep = mjd_to_utc(res["epoch_mjd2000"][0] + MJD2000).replace(tzinfo=None)
+    t_dep = mjd_to_utc(res["epoch_mjd2000"][0] + PK_MJD2000_BASE).replace(tzinfo=None)
     try:
         hyp = s1.build_hyperbola(vinf_eq, 6700.0)
     except Exception as exc:
         return dict(ok=False, err=str(exc))
     az_lo, az_hi = float(getattr(s1, "AZ_LO", 90.0)), float(getattr(s1, "AZ_HI", 175.0))
-    t_tmi = t_dep - timedelta(hours=hyp.t_soi_h)
+    vinf_kms = float(np.linalg.norm(vinf_eq))
+    soi_km = float(getattr(s1, "R_SOI", 9.24e5))
+    t_soi_extra = timedelta(seconds=soi_km / vinf_kms)
+    t_tmi = t_dep + t_soi_extra - timedelta(hours=hyp.t_soi_h)
     step = float(step_min)
     n = int(max(1.0, float(back_days) * 1440.0) / step)
     t_start = t_tmi - timedelta(days=float(back_days))
@@ -1240,13 +1639,14 @@ def launch_closure(res, prob: PureMGA, coast_max=30.0, back_days=3.0,
             gm = s1.prograde_at(hyp, ts, s1.WENCHANG[0], s1.WENCHANG[1])
             if gm:
                 soi = ts + timedelta(minutes=gm.coast_min) + timedelta(hours=hyp.t_soi_h)
+                t_anchor = t_dep + t_soi_extra
                 roots.append(dict(
                     t_launch_utc=ts.strftime("%Y-%m-%d %H:%M:%S"),
                     coast_min=float(gm.coast_min), inc_deg=float(gm.inc_deg),
                     az_deg=float(gm.az_deg),
                     in_corridor=bool(az_lo <= gm.az_deg <= az_hi),
                     soi_exit_utc=soi.strftime("%Y-%m-%d %H:%M:%S"),
-                    residual_min=float((soi - t_dep).total_seconds() / 60.0)))
+                    residual_min=float((soi - t_anchor).total_seconds() / 60.0)))
             prev = None
             continue
         prev = (t, f)
@@ -1295,28 +1695,25 @@ def launch_closure(res, prob: PureMGA, coast_max=30.0, back_days=3.0,
 
 def chain_close(prob: PureMGA, best, coast_max=30.0, pop=24, gen=30,
                 iters=3, seed=1, verbose=True):
-    """像 step2 那样，把出发历元换成"滑完就发"的那一瞬。
-
-    step2 的做法是**解方程**而不是"事后对表"：
-        先算出发 v∞ → 反解出 TMI/近心点时刻 → 在当日窗口里解出满足
-        t_L + coast = t_TMI 的发射时刻。
-    这里完全一样，只是锚点从近心点换成 SOI 出口（纯 MGA 的 departure）：
-        t_L + coast(t_L) + t_SOI = t_dep
-    当前 t0 若解不出"滑行 ≤ coast_max"的走廊根，就沿着窗口把 t0 挪到
-    能解出来的那一天（每挪一格都重收轨迹，缺陷仍压到 0）。
-    返回新的 best；闭合表挂在 best["chain_scan"] / best["wenchang"] 上。
+    """定时闭合（分层筛选）：
+      第 1 遍  只 evaluate（打靶热启动缓存生效）+ 5 min 步长 launch_closure
+               粗筛"哪几格能滑完就发"；
+      第 2 遍  只精修倾角最小的前 3 格（maxiter=80），闭合复验用 1 min 步长；
+               精修时临时收窄 t0_bounds 把 t0 锁在该格，避免 SLSQP 把出发日
+               拉回窗口另一端（否则漂移检查会把精修结果全否掉）。
+    闭合表挂 best["chain_scan"] / best["wenchang"]。
     """
     q0 = launch_closure(best, prob, coast_max=coast_max)
     log = [dict(t0=float(best["t0"]), J=float(best["J"]),
                 defect_m_s=float(best.get("max_defect", 0.0) * 1e3),
+                polished=False,
                 **{k: q0.get(k) for k in ("t_launch_utc", "coast_min", "inc_deg",
                                           "az_deg", "in_corridor", "soi_gap_min",
                                           "launchable")})]
     if verbose:
         print("  [定时闭合] t0=%.4f  %s  滑行 %s min  倾角 %s°  方位 %s°  "
               "残差 %s min"
-              % (best["t0"],
-                 q0.get("t_launch_utc", "—"),
+              % (best["t0"], q0.get("t_launch_utc", "—"),
                  "%.1f" % q0["coast_min"] if q0.get("coast_min") is not None else "—",
                  "%.2f" % q0["inc_deg"] if q0.get("inc_deg") is not None else "—",
                  "%.2f" % q0["az_deg"] if q0.get("az_deg") is not None else "—",
@@ -1326,56 +1723,81 @@ def chain_close(prob: PureMGA, best, coast_max=30.0, pop=24, gen=30,
         best["wenchang"] = q0
         if verbose:
             print("  [定时闭合] 现历元即闭合：滑行 %.1f min ≤ %.0f min，"
-                  "倾角 %.2f°，SOI 出口精确落在 t0" %
-                  (q0["coast_min"], coast_max, q0["inc_deg"]))
+                  "倾角 %.2f°，SOI 出口精确落在 t0"
+                  % (q0["coast_min"], coast_max, q0["inc_deg"]))
         return best
 
     window = getattr(prob, "t0_window", None) or prob.t0_bounds
     span = float(getattr(prob, "_cc_span", 3.0))
     stepd = float(getattr(prob, "_cc_step", 0.05))
-    # 扫描只允许往"发射窗口"里挪：窗口是输入（P3），不能挪到窗口外去凑闭合
     t_hi = min(float(window[1]), float(best["t0"]) + span)
     n = int(round(span / stepd))
+    # ---- 第 1 遍：廉价扫描（只 evaluate，不 polish；5 min 步长粗筛）----
     cur = best
-    closed = []            # 所有"滑完就发"的格点：最后按倾角挑，不要见好就收
+    hits = []
     for k in range(1, n + 1):
         tg = float(best["t0"]) + k * stepd
         if tg > t_hi:
             break
-        old = prob.t0_bounds
-        prob.t0_bounds = (tg - 0.02, tg + 0.02)
-        try:
-            xx = list(cur["x"]); xx[0] = tg
-            cand = polish(prob, dict(cur, x=xx))
-            if (not cand.get("ok")) or abs(cand["x"][0] - tg) > 0.03:
-                cand = prob.evaluate(xx)
-        finally:
-            prob.t0_bounds = old
+        xx = list(cur["x"]); xx[0] = tg
+        cand = prob.evaluate(xx)
         if not cand.get("ok"):
             continue
-        q = launch_closure(cand, prob, coast_max=coast_max)
+        q = launch_closure(cand, prob, coast_max=coast_max, step_min=5.0)
         log.append(dict(t0=float(cand["t0"]), J=float(cand["J"]),
                         defect_m_s=float(cand.get("max_defect", 0.0) * 1e3),
+                        polished=False,
                         **{kk: q.get(kk) for kk in ("t_launch_utc", "coast_min",
                                                     "inc_deg", "az_deg", "in_corridor",
                                                     "soi_gap_min", "launchable")}))
         if q.get("launchable") and cand.get("feasible"):
-            closed.append((float(q["inc_deg"]), float(cand["J"]), cand))
-        # 没闭合的格子也保留：只要物理目标没跑掉，就继续拿它当下一格的起点
+            hits.append((float(q["inc_deg"]), float(cand["J"]), cand, q, tg))
         if cand["J"] < cur["J"] + 0.5:
             cur = cand
-    if closed:
-        # 低倾角优先（step1 的"低倾角 + 短滑行"口径），同倾角逐 J
-        closed.sort(key=lambda z: (z[0], z[1]))
-        best = closed[0][2]
+    if verbose:
+        n_launch = sum(1 for r in log[1:] if r.get("launchable"))
+        print("  [定时闭合] 廉价扫描 %d 格（5 min 步长）→ %d 格可发 / %d 格入精修，"
+              "只精修倾角最小的前 3 名"
+              % (len(log) - 1, n_launch, len(hits)))
+    # ---- 第 2 遍：只精修前 3 个入围格 ----
+    closed = []
+    for inc0, J0, cand, q, tg in sorted(hits, key=lambda z: (z[0], z[1]))[:3]:
+        old = prob.t0_bounds
+        try:
+            prob.t0_bounds = (tg - 0.02, tg + 0.02)
+            c2 = polish(prob, dict(cand), maxiter=80)
+        finally:
+            prob.t0_bounds = old
+        if (c2.get("ok") and c2.get("feasible")
+                and abs(float(np.asarray(c2["x"])[0]) - float(cand["x"][0])) <= 0.03):
+            q2 = launch_closure(c2, prob, coast_max=coast_max)   # 1 min 步长精算
+            log.append(dict(t0=float(c2["t0"]), J=float(c2["J"]),
+                            defect_m_s=float(c2.get("max_defect", 0.0) * 1e3),
+                            polished=True,
+                            **{kk: q2.get(kk) for kk in ("t_launch_utc", "coast_min",
+                                                         "inc_deg", "az_deg", "in_corridor",
+                                                         "soi_gap_min", "launchable")}))
+            if q2.get("launchable"):
+                closed.append((float(q2["inc_deg"]), float(c2["J"]), c2, q2))
+                continue
+        closed.append((inc0, J0, cand, q))   # 精修失败/滑出 → 保留廉价层解
+    if not closed:
+        best = cur
+        best["chain_scan"] = log
+        best["wenchang"] = launch_closure(best, prob, coast_max=coast_max)
+        if verbose:
+            print("  [定时闭合] 扫描 %d 格（%.2f d/格）→ 窗口内无可闭合发射日"
+                  % (len(log) - 1, stepd))
+        return best
+    closed.sort(key=lambda z: (z[0], z[1]))   # 低倾角优先，同倾角逐 J
+    best = closed[0][2]
     best["chain_scan"] = log
-    qf = launch_closure(best, prob, coast_max=coast_max)
+    qf = closed[0][3]
     best["wenchang"] = qf
     if verbose:
         print("  [定时闭合] 扫描 %d 格（%.2f d/格）→ t0=%.4f，%s 滑行 %s min，"
               "倾角 %s°，方位 %s°，残差 %+.2f min，chain_ok=%s"
-              % (len(log) - 1, stepd, best["t0"],
-                 qf.get("t_launch_utc", "—"),
+              % (len(log) - 1, stepd, best["t0"], qf.get("t_launch_utc", "—"),
                  "%.1f" % qf["coast_min"] if qf.get("coast_min") is not None else "—",
                  "%.2f" % qf["inc_deg"] if qf.get("inc_deg") is not None else "—",
                  "%.2f" % qf["az_deg"] if qf.get("az_deg") is not None else "—",
@@ -1387,11 +1809,19 @@ def chain_close(prob: PureMGA, best, coast_max=30.0, pop=24, gen=30,
 # DE421 复核：把低精度历表下搜到的解拿到高精度历表下重打一遍靶
 # ---------------------------------------------------------------------------
 def load_step6():
-    """step6 里有 DE421（.bsp 或 PyPI de421 包）的日心状态接口，复用它。"""
+    """载入 DE421 日心状态接口（.bsp 或 PyPI de421 包）。"""
     import importlib.util
     import warnings
     here = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(here, "step6_引力辅助修正与EMEJ桥接.py")
+    names = ("step6_引力辅助修正与EMEJ桥接.py", "step6.py")
+    for name in names:
+        path = os.path.join(here, name)
+        if os.path.isfile(path):
+            break
+    else:
+        raise FileNotFoundError(
+            "在 %s 下找不到 step6 桥接模块（找过 %s）"
+            % (here, " / ".join(names)))
     spec = importlib.util.spec_from_file_location("step6_de421", path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["step6_de421"] = mod
@@ -1460,7 +1890,10 @@ class _EphDE421:
             t = t() if callable(t) else t
         else:
             t = float(epoch)
-        r, v = self._s6._b_state(self.name, float(t) + MJD2000)
+        # step6 的 _b_state 以标准 MJD 为输入（jd=t_mjd+2400000.5）。pykep
+        # 世界参数 t 的零点为 MJD 51544.0（PK_MJD2000_BASE），故查星历用
+        # t + PK_MJD2000_BASE；de421 与 jpl_lp 由此得到同一物理时刻的轨迹。
+        r, v = self._s6._b_state(self.name, float(t) + PK_MJD2000_BASE)
         return (np.asarray(r, float) * 1e3, np.asarray(v, float) * 1e3)
 
 
@@ -1692,21 +2125,21 @@ def main(argv=None):
                          "分支数超过它就直接截断，只比每段第 0 支——截断会在冠军"
                          "那行标出来，别把没枚举当成不存在")
     ap.add_argument("--serial", action="store_true",
-                    help="单进程串行跑所有岛（对拍/调试用，结果与并行逐位一致）")
+                    help="单进程串行跑所有岛")
     ap.add_argument("--workers", type=int, default=None,
                     help="并行度上限，默认 auto = min(岛数, CPU 核数, 8)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--x-seed", help="已知染色体 JSON（含 x 字段）")
     ap.add_argument("--replay", action="store_true",
                     help="跳过 SADE，把 --x-seed 那条染色体原样解码一遍再导出"
-                         "（逐位复放，回归对拍用）")
+                         "（复放已知染色体）")
     ap.add_argument("--no-families", action="store_true",
                     help="不打印分支族谱（默认打，一屏以内）")
     ap.add_argument("--polish", action="store_true", help="SLSQP 精修")
     ap.add_argument("--wenchang", action="store_true", help="文昌几何后检")
     ap.add_argument("--wc-max-coast", type=float, default=30.0,
-                    help="文昌判据里的停泊轨道滑行上限 min（默认 30，同 step1 "
-                         "--max-coast）；超过就标 coast_ok=False / launchable=False")
+                    help="文昌判据里的停泊轨道滑行上限 min（默认 30，文昌几何口径）；"
+                         "超过就标 coast_ok=False / launchable=False")
     ap.add_argument("--chain-close", action="store_true",
                     help="定时闭合：解 t_L + coast + t_SOI = t0（像 step2 的 tmi_hit），"
                          "当前历元解不出短滑行发射就沿窗口往后找，找到能 '滑完就发' 的那天")
@@ -1723,7 +2156,35 @@ def main(argv=None):
     ap.add_argument("--scan-gen", type=int, default=250)
     ap.add_argument("--out", default="data/puremga_nodes.json")
     ap.add_argument("--csv", default=None)
+    ap.add_argument("--epoch-shift", type=float, default=None,
+                    help="导出节点历元的补偿天数（默认 -0.5 d，pykep 2.x/3.x 通用；"
+                         "jpl_lp 与 de421 各有独立变量 EPOCH_SHIFT1/EPOCH_SHIFT2，"
+                         "均为 -0.5；用 diag_epoch_offset.py 对表后可手动指定）")
     args = ap.parse_args(argv)
+    # 两种历表模式各有独立补偿变量：
+    #   jpl_lp -> EPOCH_SHIFT1 ；de421 -> EPOCH_SHIFT2
+    # --epoch-shift 只覆盖当前选择的那一个。
+    set_eph_kind(args.eph)
+    if args.epoch_shift is not None:
+        set_epoch_shift(args.eph, args.epoch_shift)
+    # 对表诊断：两版 pykep 的 epoch(0).jd 都应是 2451544.5，探测值应为 -0.5。
+    probe = _auto_epoch_shift()
+    cur = epoch_shift(args.eph)
+    print("[pykep 适配] API=%s | pykep=%s | epoch(0).jd=%.1f | 零点对表=%+.3f d | "
+          "%s 导出历元补偿=%+.3f d" %
+          (pk_api_branch(), getattr(pk, "__version__", "?"), _epoch_jd0(),
+           probe, args.eph, cur))
+    if (args.epoch_shift is None and abs(probe - cur) > 1e-6):
+        print("[pykep 适配][告警] 本机 epoch 零点对表 %+.3f d 与默认 %+.3f d 不符，"
+              "请核对后用 --epoch-shift 显式指定" % (probe, cur))
+
+    # 初始化哨兵：几何模块构造失败时直接报错，避免闭合过程静默退化。
+    if args.chain_close or args.wenchang:
+        try:
+            load_step1()
+        except Exception as exc:
+            print("[错误] 文昌几何模块初始化失败：%s" % exc)
+            return 1
 
     ncpu = os.cpu_count() or 1
     islands = (min(ncpu, 8) if str(args.islands).lower() == "auto"
@@ -1775,7 +2236,7 @@ def main(argv=None):
             ap.error("--replay 要配 --x-seed（复放的就是那条染色体）")
         print("复放：%d 维染色体原样解码，不跑 SADE" % len(x_seed))
         if x_seed and len(x_seed) == 1 + prob.n_legs and prob.k_gene:
-            # 旧版留档的染色体没有 k 基因（每段只带 TOF），按 k=0 直飞解码。
+            # 留档染色体不含 k 基因（每段只带 TOF），按 k=0 直飞解码。
             prob.kmax = [0] * prob.n_legs
             prob.k_gene = []
             print("圈数基因：该染色体无 k 位，各段圈数按 --revs/算例默认值")
@@ -1853,7 +2314,7 @@ def main(argv=None):
         # 两种口径一起报：
         #   wenchang_check = "窗口里最省倾角那一刻"（不保证 SOI 落在 t0 上）
         #   launch_closure = "滑完就发"那一刻（SOI 精确落在 t0，代价是滑行可能长）
-        # --chain-close 已经算过闭合解，就别让旧口径把它盖掉。
+        # --chain-close 已给出闭合解时，两种口径并列输出、互不覆盖。
         wc = wenchang_check(best, prob, coast_max=args.wc_max_coast)
         print("\n文昌发射几何（窗口内最省倾角那一刻）:")
         if wc.get("ok"):
@@ -1865,7 +2326,7 @@ def main(argv=None):
             msg = wc.get("err") or wc.get("reason") or str(wc)
             print("  不可行：%s" % msg)
         if wc.get("ok") and not wc.get("coast_ok"):
-            print("  [!] 滑行 %.1f min > %.0f min：走廊能进，但按 step1 口径"
+            print("  [!] 滑行 %.1f min > %.0f min：走廊能进，但按文昌判据"
                    "（滑行短）这一天不算能发 → 用 --chain-close 找闭合日"
                    % (wc["coast_min"], args.wc_max_coast))
         if args.chain_close and (best.get("wenchang") or {}).get("method"):
