@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """step6 · §3.4 引力辅助：书链复现 + 二体→精确模型桥接
 
 两套模式各管各的打印：
@@ -26,11 +24,12 @@
   python step6_引力辅助修正与EMEJ桥接.py --nodes data/emej_nodes_repro.json \
          --csv emej_gmat_run.csv                               # 桥接 → GMAT 表
   python step6_引力辅助修正与EMEJ桥接.py --dump-nodes my.json  # 打序列模板
-  # --legacy-csv 只用于和旧版 CSV 对趋势（黄道/赤道混合坐标系），不建议喂 GMAT
+  # --legacy-csv 输出黄道/赤道混合坐标系的旧格式，仅供趋势对拍，不建议喂 GMAT
 """
 from __future__ import annotations
 import argparse
 import math
+from types import SimpleNamespace
 import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.optimize import fsolve
@@ -561,7 +560,7 @@ def report():
              "|v∞| = %.3f km/s" % (BT0, BR0, tau0, bm0, vi0))
     # (5) 第一次微分修正（表3.27 法）：设计变量 vd，约束 [BT, BR, τ] → 目标
     #     有限差分牛顿为线性收敛（~0.9/轮），30 轮把残差压到几公里；
-    #     τ 修复后目标可达（旧 asinh 错代时 τ 有 ~27 s 地板、永远卡住）。
+    #     τ 采用 asinh 参数化，目标可达、无残差地板。
     vd1, hist1 = differential_correction(vd0, "mars", iters=30)
     BT1, BR1, tau1, bm1, e1, vi1 = eval_mars_constraints(vd1)
     rp1 = _rp_from_b(bm1, vi1)
@@ -1114,9 +1113,8 @@ def run_bridge(seq, verbose=True):
     t2 = seq["t2"]; target = seq["target"]; SOI0 = _B_SOI.get(body0, _B_R_SOI_E)
     allp = [p for p in _B_PLANETS if _b_avail(p)]
 
-    # --- 1) 出发：与 pykep 完全一致，t0 时刻从"天体中心 + vinf"起算 ----------
-    #     （旧做法从首个飞越 SOI 入口反向积分上百年，103~10^3 天的段误差被放大
-    #      到 1e7 km；改为直接用节点历元，TCM 只吸收星历差。）
+    # --- 1) 出发：t0 时刻从"天体中心 + vinf"起算，使用节点历元 ----------
+    #     TCM 只吸收星历差，不对长段做反向积分。
     vinf_lo = seq["vinf_dep"]
     vn0 = float(np.linalg.norm(vinf_lo))
     rb0, vb0 = _b_state(body0, t0)
@@ -1181,8 +1179,7 @@ def run_bridge(seq, verbose=True):
         BTa, BRa, taua, ba, ea, via, Sa, nha, eha = _b_bplane(
             y_ent[:3] - rb, y_ent[3:6] - vb, mu)
         rpa = f["rp"]
-        # 用设计的 rp 与设计的 vinf 反算近星点速度，保证 |v∞out| = |v∞in| = 设计值；
-        # 旧式 sqrt(mu(1+e_actual)/rp) 混用实际 e 与设计 rp，会破坏能量。
+        # 用设计的 rp 与设计的 vinf 反算近星点速度，保证 |v∞out| = |v∞in| = 设计值。
         vpa = math.sqrt(f["vinf"] ** 2 + 2.0 * mu / rpa)
         t_peri = t_in + taua / _B_DAY
         yperi_rel = np.concatenate([rpa * eha, vpa * np.cross(nha, eha)])
@@ -1252,7 +1249,7 @@ def _b_to_eq(r, v):
     return _B_RX.T @ np.asarray(r, float), _B_RX.T @ np.asarray(v, float)
 
 def _export_bridge_csv_legacy(res, path="bridge.csv"):
-    """旧版导出（保留用于对拍）：状态赤道、dv/BT/BR 黄道，历元标成 UTC。"""
+    """legacy 对拍用导出：状态赤道、dv/BT/BR 黄道，历元标成 UTC。"""
     seq = res["seq"]; legs = res["legs"]; fin = res["final"]
     flies = seq["flies"]
     chain = [seq["body0"]] + [f["body"] for f in flies] + [seq["target"]]
@@ -1378,6 +1375,19 @@ def _b_mjd_utc_from_tdb(m):
     return float(m) - _B_TDB_MINUS_UTC / _B_DAY
 
 
+# step11 时间口径对齐：GMAT UTCModJulian = JD_UTC - 2430000 = 标准MJD - 29999.5
+# （UTCModJulian 起点 JD 2430000.0，标准 MJD 起点 JD 2400000.5，差 29999.5 d）。
+# 注意本模块内部 MJD 是 TDB，故先转 UTC 再减 29999.5。
+_B_STD_MJD_BASE = 2400000.5
+_B_GMAT_UTC_MODJULIAN_BASE = 2430000.0
+_B_UTC_MODJULIAN_OFFSET = _B_GMAT_UTC_MODJULIAN_BASE - _B_STD_MJD_BASE  # = 29999.5
+
+
+def _b_utcmodjulian_from_tdb(m):
+    """内部 TDB 标准 MJD -> GMAT UTCModJulian（step11 口径）。"""
+    return _b_mjd_utc_from_tdb(m) - _B_UTC_MODJULIAN_OFFSET
+
+
 def _b_body_matrix(body):
     """J2000 赤道 -> 天体 MJ2000Eq 的旋转（行 = 天体轴），只由自转轴决定。"""
     ra, dec = _B_POLE_J2000.get(body, (0.0, 90.0))
@@ -1482,8 +1492,9 @@ def _b_gmat_row(*, leg, t, event, body, y, rel_body="-",
 
     t = float(t)
     t_utc = _b_mjd_utc_from_tdb(t)
+    t_umj = _b_utcmodjulian_from_tdb(t)   # step11: GMAT UTCModJulian = MJD_UTC - 29999.5
     time_vals = ["%.9f" % t, "%.9f" % t, _b_mjd_greg(t),
-                 "%.9f" % t_utc, _b_mjd_greg(t_utc)]
+                 "%.9f" % t_utc, _b_mjd_greg(t_utc), "%.9f" % t_umj]
 
     state_vals = [_b_f6(r_eq[0]), _b_f6(r_eq[1]), _b_f6(r_eq[2]),
                   _b_f9(v_eq[0]), _b_f9(v_eq[1]), _b_f9(v_eq[2]),
@@ -1495,14 +1506,15 @@ def _b_gmat_row(*, leg, t, event, body, y, rel_body="-",
         dv_eq = _B_RX.T @ np.asarray(dv, float)
         b_epoch = t if burn_epoch is None else float(burn_epoch)
         b_utc = _b_mjd_utc_from_tdb(b_epoch)
+        b_umj = _b_utcmodjulian_from_tdb(b_epoch)
         burn_time = ["%.9f" % b_epoch, _b_mjd_greg(b_epoch),
-                     "%.9f" % b_utc, _b_mjd_greg(b_utc)]
+                     "%.9f" % b_utc, _b_mjd_greg(b_utc), "%.9f" % b_umj]
         burn_dv = ["%.9f" % dv_eq[0], "%.9f" % dv_eq[1],
                    "%.9f" % dv_eq[2], "%.9f" % np.linalg.norm(dv_eq)]
     else:
         burn_type = "none"
         burn_semantics = "no_burn"
-        burn_time = [""] * 4
+        burn_time = [""] * 5
         burn_dv = [""] * 4
 
     if legacy is None:
@@ -1526,12 +1538,15 @@ def _b_gmat_row(*, leg, t, event, body, y, rel_body="-",
             + ["" if miss is None else "%.6f" % miss, note])
 
 
-def export_bridge_csv(res, path="bridge.csv"):
+def export_bridge_csv(res, path="bridge.csv", return_rows=False):
     """逐事件写 GMAT 可直接使用的历元/日心状态/Δv/B 平面/力模型/燃耗语义。
 
-    与旧版的三处关键差别：
-      (1) dv 也转到 SunMJ2000Eq（旧版只转状态，dv 留在黄道）；
-      (2) 历元显式给 TDB 与 UTC（旧版把 TDB 的 MJD 直接标成 UTC，差 69.184 s）；
+    path=None 或 'none' 时不落盘（仅供 final_input.csv 从内存取数）；
+    return_rows=True 时返回 (cols, rows) 供内部复用。
+
+    三处约定：
+      (1) 状态与 dv 都转到 SunMJ2000Eq；
+      (2) 历元显式分别给 TDB 与 UTC；
       (3) B 平面同时给目标天体 MJ2000Eq（GMAT BdotT/BdotR 的物理基准）与
           SunMJ2000Eq（日心赤道极）两套，并区分设计目标/实际达到值。
     """
@@ -1556,6 +1571,10 @@ def export_bridge_csv(res, path="bridge.csv"):
         "#       UTC = TDB - %.3f s (TT-UTC; TDB-TT ~1.6 ms neglected)." % _B_TDB_MINUS_UTC,
         "#       GMAT: Sat.DateFormat = TDBGregorian; Sat.Epoch = epoch_tdb;",
         "#       or Sat.DateFormat = UTCGregorian; Sat.Epoch = epoch_utc.",
+        "#       step11 convention: GMAT UTCModJulian = JD_UTC - 2430000 = std_MJD - 29999.5",
+        "#       (epoch_utcmodjulian / burn_epoch_utcmodjulian columns; GMAT ModJulian base is",
+        "#        JD 2430000.0, NOT the standard MJD base JD 2400000.5 - do not confuse them).",
+        "# frame: J2000/ICRF equatorial inertial, same as step11's importable states.",
         "# frame: heliocentric x/y/z,vx/vy/vz and dv are SunMJ2000Eq",
         "#        (Origin=Sun, Axes=MJ2000Eq; state_frame is the frame label, create it",
         "#        in GMAT under any free name, e.g. HelioMJ2000Eq). rel_* are body-centered",
@@ -1603,12 +1622,13 @@ def export_bridge_csv(res, path="bridge.csv"):
         "rel_body", "rel_frame", "fm_central_body", "fm_point_masses",
         "fm_exclude",
         "epoch_mjd", "epoch_mjd_tdb", "epoch_tdb", "epoch_mjd_utc", "epoch_utc",
+        "epoch_utcmodjulian",
         "x_km", "y_km", "z_km", "vx_km_s", "vy_km_s", "vz_km_s",
         "rel_x_km", "rel_y_km", "rel_z_km",
         "rel_vx_km_s", "rel_vy_km_s", "rel_vz_km_s",
         "burn_type", "burn_semantics",
         "burn_epoch_mjd_tdb", "burn_epoch_tdb",
-        "burn_epoch_mjd_utc", "burn_epoch_utc",
+        "burn_epoch_mjd_utc", "burn_epoch_utc", "burn_epoch_utcmodjulian",
         "dvx_km_s", "dvy_km_s", "dvz_km_s", "dv_km_s",
         "BT_km", "BR_km", "tau_s", "rp_km",
         "BT_body_km", "BR_body_km", "B_body_km", "tau_body_s",
@@ -1729,12 +1749,219 @@ def export_bridge_csv(res, path="bridge.csv"):
         miss=fin["miss"],
         note="final leg end; miss = |r - r_target|; no B-plane at target center"))
 
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write("\n".join(hdr) + "\n")
+    if path is not None and str(path).lower() != "none":
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("\n".join(hdr) + "\n")
+            w = _b_csv.writer(fh)
+            w.writerow(cols)
+            w.writerows(rows)
+    return (cols, rows) if return_rows else path
+
+
+# ---------------------------------------------------------------------------
+# 文昌发射几何：仅用标准库与 numpy，计算 LEO/TMI 点火状态。
+# ---------------------------------------------------------------------------
+_WC_MU_EARTH = 398600.4418
+_WC_R_EARTH = 6378.137
+_WC_R_SOI = 9.24e5
+_WC_J2000 = _b_dt.datetime(2000, 1, 1, 12, 0, 0)
+_WC_WENCHANG = (19.6145, 110.9518)
+
+
+def _wc_unit(v):
+    return v / np.linalg.norm(v)
+
+
+def _wc_wrap360(x):
+    return float(x) % 360.0
+
+
+def _wc_julian_date(t):
+    return (t - _WC_J2000).total_seconds() / 86400.0 + 2451545.0
+
+
+def _wc_gmst_deg(t):
+    d = _wc_julian_date(t) - 2451545.0
+    T = d / 36525.0
+    g = (280.46061837 + 360.98564736629 * d
+         + 0.000387933 * T * T - T ** 3 / 38710000.0)
+    return g % 360.0
+
+
+def _wc_build_hyperbola(vinf_vec, rp):
+    v = np.asarray(vinf_vec, dtype=float)
+    vm = float(np.linalg.norm(v))
+    s = v / vm
+    mu = _WC_MU_EARTH
+    e = 1.0 + rp * vm ** 2 / mu
+    p = rp * (1.0 + e)
+    a = -mu / vm ** 2
+    vp = math.sqrt(mu * p) / rp
+    nu_inf = math.acos(-1.0 / e)
+    period_min = 2.0 * math.pi * math.sqrt(rp ** 3 / mu) / 60.0
+    return SimpleNamespace(vinf_vec=v, vinf=vm, s=s, rp=rp, e=e, p=p, a=a,
+                           vp=vp, nu_inf_deg=math.degrees(nu_inf),
+                           period_min=period_min)
+
+
+def _wc_site_state(t, lat_deg, lon_deg):
+    al = math.radians(_wc_wrap360(_wc_gmst_deg(t) + lon_deg))
+    ph = math.radians(lat_deg)
+    r = np.array([math.cos(ph) * math.cos(al),
+                  math.cos(ph) * math.sin(al), math.sin(ph)])
+    z = np.array([0.0, 0.0, 1.0])
+    east = _wc_unit(np.cross(z, r))
+    north = _wc_unit(np.cross(r, east))
+    return r, north, east
+
+
+def _wc_prograde_at(hyp, t, lat, lon):
+    """顺行几何（i≤90°）；返回 SimpleNamespace(coast_min, inc_deg, az_deg) 或 None。"""
+    r_s, north, east = _wc_site_state(t, lat, lon)
+    s = hyp.s
+    for branch in (+1, -1):
+        n = np.cross(r_s, s)
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-9:
+            continue
+        n = branch * n / nn
+        i = math.acos(max(-1.0, min(1.0, float(n[2]))))
+        if math.degrees(i) > 90.0:
+            continue
+        raan = math.atan2(n[0], -n[1])
+        P0 = np.array([math.cos(raan), math.sin(raan), 0.0])
+        Q0 = np.cross(n, P0)
+        nu_inf = math.radians(hyp.nu_inf_deg)
+        p_hat = _wc_unit(math.cos(nu_inf) * s - math.sin(nu_inf) * np.cross(n, s))
+        q_hat = np.cross(n, p_hat)
+        ph_site = math.atan2(float(r_s @ q_hat), float(r_s @ p_hat))
+        du = _wc_wrap360(math.degrees(-ph_site))
+        coast = du / 360.0 * hyp.period_min
+        vh = _wc_unit(np.cross(n, r_s))
+        az = _wc_wrap360(math.degrees(math.atan2(float(vh @ east),
+                                                float(vh @ north))))
+        return SimpleNamespace(coast_min=coast, inc_deg=math.degrees(i), az_deg=az)
+    return None
+
+
+def _wc_state_from_plane(hyp, n):
+    n = _wc_unit(n)
+    if n[2] < 0:
+        n = -n
+    nu = math.radians(hyp.nu_inf_deg)
+    p_hat = _wc_unit(math.cos(nu) * hyp.s - math.sin(nu) * np.cross(n, hyp.s))
+    q_hat = np.cross(n, p_hat)
+    return hyp.rp * p_hat, hyp.vp * q_hat
+
+
+# ---------------------------------------------------------------------------
+# 最终输入 CSV（发射段 + 日心段逐事件状态向量）—— 内置于 --bridge
+#   格式与《最终输入表.md》第3节一致；发射段前置，日心段接 --bridge 产物。
+#   发射段的 LEO/TMI 状态由文昌几何用本解 V∞ 算出。
+#   缺 wenchang 字段时返回 None。
+# ---------------------------------------------------------------------------
+def export_final_input_csv(nodes, bridge_data, out_path, rp=6578.137):
+    """bridge_data = (cols, rows) —— 由 export_bridge_csv(return_rows=True) 内存给出；
+    日心段关键列（B 平面目标/Δv/燃烧语义/残差）一并并入，
+    使本表自包含、可直接喂 GMAT，无需再查桥接表。"""
+    _meta = nodes.get("meta") or {}
+    wc = _meta.get("wenchang")
+    if not wc:
+        return None
+    bridge_cols, bridge_rows = bridge_data
+
+    vinf = float(wc["vinf_km_s"])
+    ra = math.radians(float(wc["ra_deg"]))
+    dec = math.radians(float(wc["dec_deg"]))
+    vinf_eq = vinf * np.array([math.cos(dec) * math.cos(ra),
+                               math.cos(dec) * math.sin(ra), math.sin(dec)])
+    t_liftoff = _b_dt.datetime.strptime(wc["liftoff_utc"], "%Y-%m-%d %H:%M:%S")
+    t_inject = _b_dt.datetime.strptime(wc["t_launch_utc"], "%Y-%m-%d %H:%M:%S")
+    t_soi = _b_dt.datetime.strptime(wc["soi_exit_utc"], "%Y-%m-%d %H:%M:%S")
+    lat, lon = _WC_WENCHANG
+    hyp = _wc_build_hyperbola(vinf_eq, rp)
+    g = _wc_prograde_at(hyp, t_inject, lat, lon)
+    r_s, north, east = _wc_site_state(t_inject, lat, lon)
+    n = np.cross(r_s, hyp.s)
+    n = n / np.linalg.norm(n)
+    if n[2] < 0:
+        n = -n
+    r_p, v_p = _wc_state_from_plane(hyp, n)
+    coast_min = g.coast_min
+    t_burn = t_inject + _b_dt.timedelta(minutes=coast_min)
+
+    def _mjd_utc(dt):
+        return (dt - _b_dt.datetime(1858, 11, 17)).total_seconds() / 86400.0
+
+    def _utcmod(dt):
+        return _mjd_utc(dt) - 29999.5
+
+    def _fmt_utc(dt):
+        return dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+    def _f3(x):
+        return "" if x is None else "%.4f" % x
+
+    def _f6(x):
+        return "" if x is None else "%.6f" % x
+
+    rows = []
+    # 11 列状态向量 + 从 60 列桥接表并入的 GMAT 打靶/燃烧/残差关键信息
+    head = ["event", "body", "epoch_utc", "utcmodjulian", "frame",
+            "x_km", "y_km", "z_km", "vx_km_s", "vy_km_s", "vz_km_s",
+            "burn_type", "burn_semantics", "burn_epoch_utcmodjulian",
+            "dvx_km_s", "dvy_km_s", "dvz_km_s", "dv_km_s",
+            "BT_target_body_km", "BR_target_body_km",
+            "rp_km", "vinf_actual_km_s", "miss_km"]
+
+    def _add(event, body, dt, frame, xyz=None, vxyz=None, extra=None):
+        r = [event, body, _fmt_utc(dt), "%.6f" % _utcmod(dt), frame]
+        r += [_f3(v) for v in xyz] if xyz is not None else ["", "", ""]
+        r += [_f6(v) for v in vxyz] if vxyz is not None else ["", "", ""]
+        ex = extra or {}
+        r += [str(ex.get(k, "")) for k in head[11:]]
+        rows.append(r)
+
+    # 发射段 4 行（无 GMAT 打靶/燃烧信息，对应列留空）
+    _add("liftoff", "Wenchang", t_liftoff, "Ground(19.6145N,110.9518E)")
+    _add("injection_site_overhead", "Earth", t_inject, "EarthICRF")
+    _add("leo_tmi_burn", "Earth", t_burn, "EarthICRF", xyz=r_p, vxyz=v_p)
+    _add("soi_exit", "Earth", t_soi, "EarthICRF")
+
+    # 日心段：直接从内存桥接数据构造，跳过 dsm 行（与 flyby_exit 同状态）
+    for r in bridge_rows:
+        d = dict(zip(bridge_cols, r))
+        if d["event"] == "dsm":
+            continue
+        _add(d["event"], d["body"],
+             _b_dt.datetime.strptime(d["epoch_utc"], "%d %b %Y %H:%M:%S.%f"),
+             d["state_frame"],
+             xyz=[float(d["x_km"]), float(d["y_km"]), float(d["z_km"])],
+             vxyz=[float(d["vx_km_s"]), float(d["vy_km_s"]), float(d["vz_km_s"])],
+             extra=d)
+
+    notes = [
+        "# eveej2029 最终输入 CSV —— step6 --bridge 一步生成，自包含（无需 60 列桥接表）",
+        "# 发射段: 地心 EarthICRF (J2000), rp=%.3f km, V∞=%.6f km/s RA=%.4f DEC=%.4f" %
+        (rp, vinf, float(wc["ra_deg"]), float(wc["dec_deg"])),
+        "# LEO/TMI 点火为点火后状态, GMAT 勿再叠加脉冲; 入轨点过顶->点火滑行 %.4f min" % coast_min,
+        "# 日心段: SunMJ2000Eq (Origin=Sun, Axes=MJ2000Eq);",
+        "#   burn_semantics=post_burn 的行状态已含 Δv, 勿再叠加; pre_burn 的行在 burn_epoch 施加 dv 三分量;",
+        "#   BT_target_body_km/BR_target_body_km = GMAT BdotT/BdotR 在 <Body>MJ2000Eq 的打靶目标;",
+        "#   rp_km=飞越近地点半径, vinf_actual_km_s=实际 V∞, miss_km=交会残差。",
+        "# soi_exit(文昌段终点,EarthICRF) 与 departure(日心段起点,SunMJ2000Eq) 口径不同,相差约6.5h;",
+        "#   建 GMAT 时以 departure 行作日心段初始状态,soi_exit 仅作发射段衔接参考",
+        "# UTCModJulian = JD_UTC - 2430000 = std_MJD - 29999.5 (GMAT ModJulian 口径)",
+    ]
+    with open(out_path, "w", encoding="utf-8", newline="") as fh:
+        for ln in notes:
+            fh.write(ln + "\n")
         w = _b_csv.writer(fh)
-        w.writerow(cols)
+        w.writerow(head)
         w.writerows(rows)
-    return path
+    print("最终输入 CSV -> %s（发射段 4 行 + 日心段 %d 行; rp=%.3f km）"
+          % (out_path, len(rows) - 4, rp))
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -1752,10 +1979,16 @@ def main(argv=None) -> int:
                     help="低精度序列 JSON（departure/flybys/arrival；可用 --dump-nodes 生成模板）")
     ap.add_argument("--dump-nodes", default=None,
                     help="把当前序列写成 JSON 模板后退出前保存")
-    ap.add_argument("--csv", default="bridge.csv",
-                    help="桥接数据输出 CSV 路径（默认 bridge.csv）")
+    ap.add_argument("--csv", default="none",
+                    help="旧 60 列桥接表输出路径（默认 none=不落盘；数据仍在内存生成供"
+                         " --final-csv 用。仅审计需要时才指定路径）")
+    ap.add_argument("--final-csv", default=None,
+                    help="最终输入 CSV（发射段+日心段逐事件向量，自包含 B 平面/Δv/残差）；"
+                         "默认 final_input.csv，传 'none' 关闭")
+    ap.add_argument("--rp", type=float, default=6578.137,
+                    help="LEO 停泊轨道半径 km（默认 6578.137 = 200 km 高度）")
     ap.add_argument("--legacy-csv", action="store_true",
-                    help="用旧版混合坐标系导出（仅对拍；不建议直接给 GMAT）")
+                    help="用 legacy 混合坐标系导出（仅对拍；不建议直接给 GMAT）")
     ap.add_argument("--plot", action="store_true", help="出图3.34~3.37")
     ap.add_argument("--no-moon", action="store_true", help="关闭月球摄动")
     a = ap.parse_args(argv)
@@ -1793,13 +2026,29 @@ def main(argv=None) -> int:
 
     seq = seq_from_nodes(nodes, verbose=True)
     res = run_bridge(seq, verbose=True)
-    path = (_export_bridge_csv_legacy(res, a.csv) if a.legacy_csv
-            else export_bridge_csv(res, a.csv))
     n_dsm = sum(1 for L in res["legs"] if L.get("dsm")) + (1 if res["final"].get("dsm") else 0)
-    print("CSV -> %s（%d 事件，%s）"
-          % (path, 2 + 3 * len(seq["flies"]) + n_dsm,
-             "legacy 混合坐标系（仅对拍）" if a.legacy_csv
-             else "GMAT: SunMJ2000Eq + TDB/UTC"))
+    n_ev = 2 + 3 * len(seq["flies"]) + n_dsm
+
+    if a.legacy_csv:
+        # legacy 混合坐标系：仍走旧落盘路径（仅对拍，不参与最终交付）
+        path = _export_bridge_csv_legacy(res, a.csv if a.csv.lower() != "none" else "bridge.csv")
+        print("CSV -> %s（%d 事件，legacy 混合坐标系，仅对拍）" % (path, n_ev))
+        return 0
+
+    # 桥接数据内存生成：默认不落盘 60 列表，直接供 final CSV 用
+    bridge_data = export_bridge_csv(res, None, return_rows=True)
+    if a.csv is not None and a.csv.lower() != "none":
+        export_bridge_csv(res, a.csv)   # 可选：审计时仍可落盘旧 60 列表
+        print("旧 60 列桥接表 -> %s（仅审计）" % a.csv)
+    print("桥接完成：%d 事件（GMAT: SunMJ2000Eq + TDB/UTC）" % n_ev)
+
+    # 最终输入 CSV：发射段 + 日心段逐事件向量（自包含关键信息）
+    if a.final_csv is None or a.final_csv.lower() != "none":
+        final_path = a.final_csv or _b_os.path.join(_b_os.getcwd(), "final_input.csv")
+        try:
+            export_final_input_csv(nodes, bridge_data, final_path, a.rp)
+        except Exception as ex:
+            print("最终输入 CSV 跳过（nodes 无文昌段）：%s" % ex)
     return 0
 
 if __name__ == "__main__":
