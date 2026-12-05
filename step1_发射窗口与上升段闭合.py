@@ -14,7 +14,7 @@ A1/A1c 出 SOI 偏离 departure 属正常（发射钟），A2/B1 严格准点（
   python step1_发射窗口与上升段闭合.py 2020-07-25 2021-02-11
   python step1_发射窗口与上升段闭合.py 2020-07-25       # 自动扫该列 |V∞| 最小到达
   python step1_发射窗口与上升段闭合.py 2020-07-25 2021-02-11 \
-         --alt 200 --ascent 18 --downrange 1600
+         --alt 200 --ascent 13 --downrange 1600
   python step1_发射窗口与上升段闭合.py "2020-07-21 17:59:19" 2021-01-30
   python step1_发射窗口与上升段闭合.py --golden 2020-07-15 2020-08-03 --max-coast 30
          # 扫出发期找滑行短的命中日，选定后再出一份全链闭合报告
@@ -50,7 +50,7 @@ AZ_LO, AZ_HI = 90.0, 175.0       # 文昌东南安全走廊
 SCAN_PRE_H = 30.0                # 窗口扫描范围（相对 t_TMI，小时）
 SCAN_POST_H = 42.0
 
-_ASC_T_DEF = 18.0                # 默认上升段时长（min），以实际运载时序为准
+_ASC_T_DEF = 13.0                # 默认上升段时长（min），step11 口径：长五 T+13min 二级一次关机（同 step8 ASCENT_MIN）；以实际运载时序为准
 _ASC_D_DEF = 1600.0              # 默认 downrange（km）
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -426,8 +426,7 @@ def ascent_chain(hyp: Hyperbola, t_anchor: datetime, t_a: float, D: float,
 
     【关键】外层扫描区间取 dsec ∈ (−T·60, 0]：
       0 < coast < T（滑行不足一圈）⇒ dsec = −coast·60 必落此区间。
-      扫描窗开错位置会撞到边缘拿"假闭合解"（教训：曾输出残差+21 min
-      却标 ✓ 的方案A1c）。
+      扫描窗只取该物理区间，避免边缘上的伪闭合解。
     返回 dict(t_lift,t_ins,A0,lat_ins,lon_ins,n,i_deg,du,coast,res1,res2,
               closed) 或 None。
     """
@@ -491,7 +490,7 @@ def ascent_chain(hyp: Hyperbola, t_anchor: datetime, t_a: float, D: float,
                 lo, flo = mid, fm
         return chain(dsec, 0.5 * (lo + hi))
 
-    # ---- 外层（修正版）：dsec ∈ (−T·60, 0]，0<coast<T 的物理区间 ----
+    # ---- 外层：dsec ∈ (−T·60, 0]，0<coast<T 的物理区间 ----
     prev, br, best = None, None, None
     for dsec in range(-int(T * 60) - 60, 1, 90):
         c = inner(float(dsec))
@@ -866,6 +865,9 @@ def report(r) -> str:
         for label, t_l, ep, g, rv, vv in r["gmat_states"]:
             L.append("  ── %s ──" % label)
             L.append("    Epoch: %s  (UTCGregorian)" % fmt_gmat(ep))
+            # step11 时间口径：UTCModJulian = JD_UTC - 2430000 = 标准MJD - 29999.5
+            L.append("    EpochUTCModJulian: %.6f  (= JD_UTC - 2430000)"
+                     % (julian_date(ep) - 2430000.0))
             L.append("    X  = %14.4f km     VX = %12.6f km/s"
                      % (rv[0], vv[0]))
             L.append("    Y  = %14.4f km     VY = %12.6f km/s"
